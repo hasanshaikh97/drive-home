@@ -53,12 +53,21 @@ jobs:
                   minSdk = 23
                   targetSdk = 34
                   versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-                  versionName = "2.$versionCode"
+                  versionName = "3.$versionCode"
+              }
+              signingConfigs {
+                  create("home") {
+                      storeFile = file("signing.p12")
+                      storeType = "PKCS12"
+                      storePassword = "drivehome"
+                      keyAlias = "drivehome"
+                      keyPassword = "drivehome"
+                  }
               }
               buildTypes {
                   getByName("release") {
                       isMinifyEnabled = false
-                      signingConfig = signingConfigs.getByName("debug")
+                      signingConfig = signingConfigs.getByName("home")
                   }
               }
               compileOptions {
@@ -81,6 +90,7 @@ jobs:
               <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
               <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
               <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
               <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
               <uses-permission
                   android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -104,7 +114,7 @@ jobs:
                   android:allowBackup="false"
                   android:icon="@drawable/ic_launcher"
                   android:label="Drive Home"
-                  android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+                  android:theme="@android:style/Theme.Material.NoActionBar">
 
                   <activity
                       android:name=".MainActivity"
@@ -112,7 +122,8 @@ jobs:
                       android:exported="true"
                       android:launchMode="singleTask"
                       android:screenOrientation="landscape"
-                      android:stateNotNeeded="true">
+                      android:stateNotNeeded="true"
+                      android:windowSoftInputMode="stateHidden|adjustNothing">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.HOME" />
@@ -126,7 +137,8 @@ jobs:
                       android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
                       android:exported="true"
                       android:label="Video player"
-                      android:screenOrientation="landscape">
+                      android:screenOrientation="landscape"
+                      android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -147,6 +159,7 @@ jobs:
           icon ic_music "M9,18 L9,5 L20,3 L20,16 M9,18 A3,3 0 1,1 3,18 A3,3 0 1,1 9,18 M20,16 A3,3 0 1,1 14,16 A3,3 0 1,1 20,16"
           icon ic_video "M3,5 L21,5 L21,19 L3,19 Z M7,5 L7,19 M17,5 L17,19 M3,12 L7,12 M17,12 L21,12"
           icon ic_tv "M3,7 L21,7 L21,20 L3,20 Z M8,3 L12,7 L16,3 M10,11 L15,13.5 L10,16 Z"
+          icon ic_apps "M4,4 L9,4 L9,9 L4,9 Z M15,4 L20,4 L20,9 L15,9 Z M4,15 L9,15 L9,20 L4,20 Z M15,15 L20,15 L20,20 L15,20 Z"
 
           cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -157,6 +170,24 @@ jobs:
               <path android:fillColor="#FF3FD0A4" android:pathData="M23,18 L25,18 L25.5,24 L22.5,24 Z M22.2,28 L25.8,28 L26.5,36 L21.5,36 Z" />
           </vector>
           EOF
+
+      - name: Signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The same key every time, so updates install over the old version.
+          if gh api "repos/$GITHUB_REPOSITORY/contents/signing.p12?ref=$GITHUB_REF_NAME" --jq .content > /tmp/key.txt 2>/dev/null; then
+            base64 -d /tmp/key.txt > app/signing.p12
+            echo "Using the saved key"
+          else
+            keytool -genkeypair -keystore app/signing.p12 -storetype PKCS12 -storepass drivehome \
+              -alias drivehome -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Drive Home"
+            gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/signing.p12" \
+              -f message="Save signing key [skip ci]" \
+              -f branch="$GITHUB_REF_NAME" \
+              -f content="$(base64 -w0 app/signing.p12)" > /dev/null || echo "Could not save the key"
+          fi
+          ls -l app/signing.p12
 
       - name: Download the Karachi map
         run: |
@@ -175,8 +206,308 @@ jobs:
           find . -type f -size 0 -delete
           count=$(ls | wc -l)
           echo "Map squares saved: $count"
-          du -sh .
           test "$count" -ge 200
+
+      - name: Download Karachi buildings
+        run: |
+          python3 -m venv /tmp/py || { python3 -m pip install --break-system-packages virtualenv && python3 -m virtualenv /tmp/py; }
+          /tmp/py/bin/pip install -q overturemaps numpy scipy shapely
+          for attempt in 1 2 3; do
+            /tmp/py/bin/overturemaps download --bbox=66.85,24.75,67.40,25.10 \
+              -f geojsonseq --type=building -o /tmp/buildings.seq && break
+            echo "Attempt $attempt failed"
+            sleep 20
+          done
+          if [ ! -s /tmp/buildings.seq ]; then
+            echo "The buildings download failed. Press Re-run all jobs to try again." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          ls -lh /tmp/buildings.seq
+
+      - name: Prepare buildings and road widths
+        run: |
+          cat > /tmp/prepare.py <<'PY'
+          import array
+          import gzip
+          import json
+          import math
+          import os
+          import struct
+
+          import numpy as np
+          from scipy.spatial import cKDTree
+          from shapely.geometry import Polygon
+          from shapely.geometry.polygon import orient
+
+          X0, X1, Y0, Y1 = 11234, 11259, 7011, 7028
+          N = 16384
+          OUT = 'app/src/main/assets/tiles'
+
+
+          def metres(y):
+              lat = math.atan(math.sinh(math.pi * (1 - 2 * y / N)))
+              return 40075016.686 * math.cos(lat) / N
+
+
+          SIZE = {y: metres(y + 0.5) for y in range(Y0, Y1 + 1)}
+          cells = {}   # square -> 64 lists of (area, record)
+          dots = {}    # square -> points along building walls
+
+
+          def guess_height(area, seed):
+              if area < 60:
+                  return 3.4 + seed % 2 * 3.1
+              if area < 200:
+                  return 3.6 + seed % 3 * 2.6
+              if area < 600:
+                  return 7.0 + seed % 3 * 3.0
+              return 8.0 + seed % 4 * 3.0
+
+
+          def add(ring, height):
+              xs = [(p[0] + 180) / 360 * N for p in ring]
+              ys = []
+              for p in ring:
+                  r = math.radians(p[1])
+                  ys.append((1 - math.log(math.tan(r) + 1 / math.cos(r)) / math.pi) / 2 * N)
+              cx = sum(xs) / len(xs)
+              cy = sum(ys) / len(ys)
+              tx, ty = int(cx), int(cy)
+              if not (X0 <= tx <= X1 and Y0 <= ty <= Y1):
+                  return False
+              m = SIZE[ty]
+              poly = Polygon([((x - tx) * m, (y - ty) * m) for x, y in zip(xs, ys)])
+              if not poly.is_valid:
+                  poly = poly.buffer(0)
+              if poly.is_empty or poly.geom_type != 'Polygon':
+                  return False
+              area = poly.area
+              if area < 15:
+                  return False
+              shape = poly.simplify(0.8)
+              if shape.is_empty or shape.geom_type != 'Polygon':
+                  shape = poly
+              limit = 12 if area > 800 else 6
+              if len(shape.exterior.coords) - 1 > limit:
+                  shape = poly.minimum_rotated_rectangle
+              if shape.geom_type != 'Polygon':
+                  return False
+              points = list(orient(shape, 1.0).exterior.coords)[:-1]
+              if not 3 <= len(points) <= 12:
+                  return False
+
+              seed = int(cx * 81920 + cy * 57344)
+              if height is None:
+                  height = guess_height(area, seed)
+              record = bytearray(struct.pack('<BB', len(points), min(255, int(height * 2 + 0.5))))
+              for p in points:
+                  for v in p[:2]:
+                      record += struct.pack('<H', max(0, min(65535, round((v + 100) / (m + 200) * 65535))))
+
+              square = (tx, ty)
+              if square not in cells:
+                  cells[square] = [[] for _ in range(64)]
+                  dots[square] = array.array('f')
+              cell = int((cy - ty) * 8) * 8 + int((cx - tx) * 8)
+              cells[square][cell].append((area, bytes(record)))
+
+              wall = dots[square]
+              for i, a in enumerate(points):
+                  b = points[(i + 1) % len(points)]
+                  steps = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / 3))
+                  for k in range(steps):
+                      wall.append(a[0] + (b[0] - a[0]) * k / steps)
+                      wall.append(a[1] + (b[1] - a[1]) * k / steps)
+              return True
+
+
+          def number(v, low, high):
+              return float(v) if isinstance(v, (int, float)) and low < v < high else None
+
+
+          total = 0
+          with open('/tmp/buildings.seq', encoding='utf-8') as f:
+              for line in f:
+                  line = line.strip('\x1e \r\n')
+                  if not line:
+                      continue
+                  item = json.loads(line)
+                  shape = item.get('geometry') or {}
+                  info = item.get('properties') or {}
+                  if info.get('is_underground'):
+                      continue
+                  height = number(info.get('height'), 2, 300)
+                  floors = number(info.get('num_floors'), 0, 90)
+                  if height is None and floors:
+                      height = floors * 3.2
+                  if shape.get('type') == 'Polygon':
+                      rings = [shape['coordinates'][0]]
+                  elif shape.get('type') == 'MultiPolygon':
+                      rings = [part[0] for part in shape['coordinates']]
+                  else:
+                      continue
+                  for ring in rings:
+                      if len(ring) >= 4 and add(ring, height):
+                          total += 1
+          print('Buildings kept:', total)
+          if total < 20000:
+              raise SystemExit('Too few buildings were found')
+
+
+          # ---- Reads the roads exactly the way the app does ----
+
+          def varint(b, i):
+              result = shift = 0
+              while True:
+                  v = b[i]
+                  i += 1
+                  result |= (v & 127) << shift
+                  if v < 128:
+                      return result, i
+                  shift += 7
+
+
+          def fields(b):
+              i = 0
+              while i < len(b):
+                  tag, i = varint(b, i)
+                  kind = tag & 7
+                  if kind == 0:
+                      v, i = varint(b, i)
+                  elif kind == 2:
+                      n, i = varint(b, i)
+                      v = b[i:i + n]
+                      i += n
+                  elif kind == 1:
+                      v = b[i:i + 8]
+                      i += 8
+                  else:
+                      v = b[i:i + 4]
+                      i += 4
+                  yield tag >> 3, v
+
+
+          def road_lines(data, m):
+              out = []
+              for field, layer in fields(data):
+                  if field != 3:
+                      continue
+                  name, extent, features = b'', 4096, []
+                  for k, v in fields(layer):
+                      if k == 1:
+                          name = v
+                      elif k == 2:
+                          features.append(v)
+                      elif k == 5:
+                          extent = v
+                  if name != b'transportation':
+                      continue
+                  for feature in features:
+                      kind, geometry = 0, None
+                      for k, v in fields(feature):
+                          if k == 3:
+                              kind = v
+                          elif k == 4:
+                              geometry = v
+                      if kind != 2 or geometry is None:
+                          continue
+                      values, i = [], 0
+                      while i < len(geometry):
+                          v, i = varint(geometry, i)
+                          values.append(v)
+                      i = x = y = 0
+                      line = []
+                      while i < len(values):
+                          command = values[i] & 7
+                          repeat = values[i] >> 3
+                          i += 1
+                          if command == 7:
+                              continue
+                          for _ in range(repeat):
+                              if command == 1:
+                                  if line:
+                                      out.append(line)
+                                  line = []
+                              x += (values[i] >> 1) ^ -(values[i] & 1)
+                              y += (values[i + 1] >> 1) ^ -(values[i + 1] & 1)
+                              i += 2
+                              line.append((x * m / extent, y * m / extent))
+                      if line:
+                          out.append(line)
+              return out
+
+
+          def free_space(tree, points, line):
+              """Usual distance from the middle of a road to the buildings on each side."""
+              left, right = [], []
+              for a, b in zip(line[:-1], line[1:]):
+                  dx, dy = b[0] - a[0], b[1] - a[1]
+                  length = math.hypot(dx, dy)
+                  if length < 4:
+                      continue
+                  ux, uy = dx / length, dy / length
+                  s = min(8.0, length / 2)
+                  while s < length:
+                      cx, cy = a[0] + ux * s, a[1] + uy * s
+                      s += 18
+                      near = tree.query_ball_point((cx, cy), 17)
+                      if not near:
+                          continue
+                      rx = points[near, 0] - cx
+                      ry = points[near, 1] - cy
+                      close = np.abs(rx * ux + ry * uy) < 5
+                      side = rx * uy - ry * ux
+                      l = side[close & (side > 0.5)]
+                      r = -side[close & (side < -0.5)]
+                      if l.size:
+                          left.append(float(l.min()))
+                      if r.size:
+                          right.append(float(r.min()))
+
+              def usual(values):
+                  return int(min(25.0, np.percentile(values, 35)) * 10) if values else 0
+
+              return usual(left), usual(right)
+
+
+          measured = 0
+          files = 0
+          for tx in range(X0, X1 + 1):
+              for ty in range(Y0, Y1 + 1):
+                  square = (tx, ty)
+                  if square not in cells:
+                      continue
+                  widths = bytearray()
+                  path = f'{OUT}/{tx}_{ty}.pbf'
+                  lines = []
+                  if os.path.exists(path):
+                      data = open(path, 'rb').read()
+                      if data[:2] == b'\x1f\x8b':
+                          data = gzip.decompress(data)
+                      lines = road_lines(data, SIZE[ty])
+                  points = np.frombuffer(dots[square], dtype=np.float32).reshape(-1, 2)
+                  tree = cKDTree(points)
+                  for line in lines:
+                      l, r = free_space(tree, points, line)
+                      measured += 1 if l and r else 0
+                      widths += bytes((l, r))
+
+                  table = bytearray()
+                  body = bytearray()
+                  start = 8 + len(widths) + 64 * 8
+                  for cell in cells[square]:
+                      kept = sorted(cell, key=lambda c: -c[0])[:900]
+                      table += struct.pack('<II', start + len(body), len(kept))
+                      for _, record in kept:
+                          body += record
+                  with open(f'{OUT}/b_{tx}_{ty}.bin', 'wb') as f:
+                      f.write(b'DHB1' + struct.pack('<I', len(lines)) + widths + table + body)
+                  files += 1
+          print('Squares with buildings:', files)
+          print('Roads measured from real buildings:', measured)
+          PY
+          /tmp/py/bin/python /tmp/prepare.py
+          du -sh app/src/main/assets/tiles
 
       - name: App code 1 - clock, prayer times, sound and video
         run: |
@@ -202,6 +533,44 @@ jobs:
                   val c = Calendar.getInstance()
                   c.timeInMillis = now()
                   return c
+              }
+          }
+          EOF
+
+          cat > CrashLog.kt <<'EOF'
+          package com.example.drivehome
+
+          import android.content.Context
+          import android.util.Log
+          import java.io.File
+
+          /** Remembers the last crash so it can be shown on the status page. */
+          object CrashLog {
+              private const val NAME = "last_crash.txt"
+              private var installed = false
+
+              fun install(context: Context) {
+                  if (installed) return
+                  installed = true
+                  val folder = context.applicationContext.filesDir
+                  val usual = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+                      try {
+                          File(folder, NAME).writeText(Log.getStackTraceString(error).take(2500))
+                      } catch (e: Exception) {
+                          // Nothing more can be done here.
+                      }
+                      usual?.uncaughtException(thread, error)
+                  }
+              }
+
+              fun read(context: Context): String {
+                  val file = File(context.filesDir, NAME)
+                  return if (file.exists()) file.readText() else ""
+              }
+
+              fun clear(context: Context) {
+                  File(context.filesDir, NAME).delete()
               }
           }
           EOF
@@ -647,7 +1016,7 @@ jobs:
 
               override fun onLocationChanged(loc: Location) {
                   if (!loc.hasSpeed()) return
-                  moving = loc.speed * 3.6f >= 5f
+                  moving = loc.speed * 3.6f >= 7f
                   if (moving) {
                       if (player.isPlaying) player.pause()
                       controls.hide()
@@ -668,7 +1037,7 @@ jobs:
           }
           EOF
 
-      - name: App code 2 - map and characters
+      - name: App code 2 - map, buildings and characters
         run: |
           cd app/src/main/java/com/example/drivehome
 
@@ -702,6 +1071,8 @@ jobs:
               val STREET = intArrayOf(
                   MOTORBIKE, CAR, RICKSHAW, MOTORBIKE, BICYCLE, BLUE_CAR, MOTORBIKE, WAGON, BICYCLE
               )
+              val ALLEY = intArrayOf(MOTORBIKE, BICYCLE, MOTORBIKE)
+              val PARKED = intArrayOf(CAR, MOTORBIKE, BLUE_CAR, RICKSHAW, WAGON, CAR, MOTORBIKE)
 
               // x, y, z, width, height, length, top width, top length, red, green, blue
               private fun part(vararg v: Number) = FloatArray(v.size) { v[it].toFloat() }
@@ -847,13 +1218,9 @@ jobs:
               private val halves = FloatArray(models.size) { t ->
                   if (t == LIGHT) 0.2f else models[t].maxOf { abs(it[0]) + it[3] / 2f }
               }
-              private val lengths = FloatArray(models.size) { t ->
-                  models[t].maxOf { abs(it[2]) + it[5] / 2f } * 2f
-              }
 
               fun half(type: Int) = halves[type]
-              fun length(type: Int) = lengths[type]
-              fun gap(type: Int) = halves[type] + 0.6f
+              fun isPerson(type: Int) = type in MAN..ELDER
 
               fun build(): Mesh {
                   val mesh = Mesh()
@@ -891,6 +1258,205 @@ jobs:
           }
           EOF
 
+          cat > Buildings.kt <<'EOF'
+          package com.example.drivehome
+
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import kotlin.math.abs
+          import kotlin.math.hypot
+
+          /** Turns building outlines into simple 3D shapes. */
+          object Architect {
+              private val homes = arrayOf(
+                  intArrayOf(240, 218, 196), intArrayOf(222, 230, 214),
+                  intArrayOf(244, 230, 196), intArrayOf(230, 208, 198)
+              )
+              private val middles = arrayOf(
+                  intArrayOf(236, 224, 206), intArrayOf(214, 222, 230), intArrayOf(236, 212, 188)
+              )
+              private val towers = arrayOf(
+                  intArrayOf(226, 230, 234), intArrayOf(206, 214, 222), intArrayOf(236, 236, 234)
+              )
+
+              fun shade(tone: IntArray, amount: Float, a: Int): Int = Mesh.color(
+                  (tone[0] * amount).toInt().coerceIn(0, 255),
+                  (tone[1] * amount).toInt().coerceIn(0, 255),
+                  (tone[2] * amount).toInt().coerceIn(0, 255), a
+              )
+
+              fun area(p: FloatArray): Float {
+                  val n = p.size / 2
+                  if (n < 3) return 0f
+                  var sum = 0f
+                  for (i in 0 until n) {
+                      val j = (i + 1) % n
+                      sum += p[i * 2] * p[j * 2 + 1] - p[j * 2] * p[i * 2 + 1]
+                  }
+                  return sum / 2f
+              }
+
+              fun seedOf(ring: FloatArray) = abs((ring[0] * 7.3f + ring[1] * 13.7f).toInt())
+
+              fun guessHeight(size: Float, seed: Int): Float = when {
+                  size < 200f -> 3.6f + (seed % 3) * 2.6f
+                  size < 600f -> 7f + (seed % 3) * 3f
+                  else -> 8f + (seed % 4) * 3f
+              }
+
+              fun building(mesh: Mesh, ring: FloatArray, base: Float, top: Float) {
+                  val n = ring.size / 2
+                  val seed = seedOf(ring)
+                  val size = area(ring)
+                  val home = size < 200f && top < 10f
+                  val middle = !home && size < 900f && top < 17f
+                  val tone = when {
+                      home -> homes[seed % homes.size]
+                      middle -> middles[seed % middles.size]
+                      else -> towers[seed % towers.size]
+                  }
+                  val lit = 90 + seed % 150
+                  for (i in 0 until n) {
+                      val j = (i + 1) % n
+                      val x1 = ring[i * 2]
+                      val z1 = ring[i * 2 + 1]
+                      val x2 = ring[j * 2]
+                      val z2 = ring[j * 2 + 1]
+                      val long = hypot(x2 - x1, z2 - z1)
+                      if (long < 0.2f) continue
+                      val light = 0.84f + 0.13f * (z2 - z1) / long + 0.06f * (x1 - x2) / long
+                      val low = shade(tone, light * 0.86f, lit)
+                      val high = shade(tone, light, lit)
+                      mesh.v(x1, base, z1, low)
+                      mesh.v(x2, base, z2, low)
+                      mesh.v(x2, top, z2, high)
+                      mesh.v(x1, base, z1, low)
+                      mesh.v(x2, top, z2, high)
+                      mesh.v(x1, top, z1, high)
+                  }
+                  val roof = shade(tone, 0.98f, 0)
+                  if (n == 4) {
+                      for (i in intArrayOf(0, 1, 2, 0, 2, 3)) mesh.v(ring[i * 2], top, ring[i * 2 + 1], roof)
+                  } else if (n <= 40) {
+                      triangles(ring) { i -> mesh.v(ring[i * 2], top, ring[i * 2 + 1], roof) }
+                  }
+                  // A water tank on some small houses
+                  if (home && seed % 4 == 0) {
+                      var cx = 0f
+                      var cz = 0f
+                      for (i in 0 until n) {
+                          cx += ring[i * 2] / n
+                          cz += ring[i * 2 + 1] / n
+                      }
+                      tank(mesh, cx, top, cz)
+                  }
+              }
+
+              private fun tank(mesh: Mesh, x: Float, y: Float, z: Float) {
+                  val blue = intArrayOf(70, 120, 170)
+                  val xs = floatArrayOf(x - .7f, x + .7f, x + .7f, x - .7f)
+                  val zs = floatArrayOf(z - .7f, z - .7f, z + .7f, z + .7f)
+                  val h = y + 1.3f
+                  for (i in 0 until 4) {
+                      val j = (i + 1) % 4
+                      val color = shade(blue, if (i % 2 == 0) 0.85f else 0.95f, 0)
+                      mesh.v(xs[i], y, zs[i], color)
+                      mesh.v(xs[j], y, zs[j], color)
+                      mesh.v(xs[j], h, zs[j], color)
+                      mesh.v(xs[i], y, zs[i], color)
+                      mesh.v(xs[j], h, zs[j], color)
+                      mesh.v(xs[i], h, zs[i], color)
+                  }
+                  for (i in intArrayOf(0, 1, 2, 0, 2, 3)) mesh.v(xs[i], h, zs[i], shade(blue, 1f, 0))
+              }
+
+              /** Cuts an outline into triangles by clipping corners. */
+              fun triangles(p: FloatArray, corner: (Int) -> Unit) {
+                  val left = ArrayList<Int>()
+                  for (i in 0 until p.size / 2) left.add(i)
+
+                  fun side(a: Int, b: Int, c: Int): Float =
+                      (p[b * 2] - p[a * 2]) * (p[c * 2 + 1] - p[a * 2 + 1]) -
+                          (p[b * 2 + 1] - p[a * 2 + 1]) * (p[c * 2] - p[a * 2])
+
+                  var i = 0
+                  var misses = 0
+                  while (left.size > 3 && misses <= left.size) {
+                      val n = left.size
+                      val at = i % n
+                      val a = left[(at + n - 1) % n]
+                      val b = left[at]
+                      val c = left[(at + 1) % n]
+                      var clear = side(a, b, c) > 0f
+                      if (clear) {
+                          for (q in left) {
+                              if (q == a || q == b || q == c) continue
+                              if (side(a, b, q) >= 0f && side(b, c, q) >= 0f && side(c, a, q) >= 0f) {
+                                  clear = false
+                                  break
+                              }
+                          }
+                      }
+                      if (clear) {
+                          corner(a)
+                          corner(b)
+                          corner(c)
+                          left.removeAt(at)
+                          misses = 0
+                      } else {
+                          i++
+                          misses++
+                      }
+                  }
+                  if (left.size == 3) for (q in left) corner(q)
+              }
+          }
+
+          /** Real building outlines and road measurements for one Karachi map square. */
+          class CityPack(private val data: ByteArray) {
+              private val buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+              private val lines: Int
+              private val table: Int
+
+              init {
+                  require(buffer.getInt(0) == 0x31424844) { "Not a building file" }
+                  lines = buffer.getInt(4)
+                  table = 8 + lines * 2
+              }
+
+              private fun byte(at: Int) = data[at].toInt() and 0xFF
+
+              /** Metres from the middle of a road to the buildings. 0 means unknown. */
+              fun left(line: Int) = if (line < lines) byte(8 + line * 2) / 10f else 0f
+              fun right(line: Int) = if (line < lines) byte(9 + line * 2) / 10f else 0f
+
+              fun count(cell: Int) = buffer.getInt(table + cell * 8 + 4)
+
+              fun build(cell: Int, metres: Double): Mesh {
+                  val mesh = Mesh()
+                  var at = buffer.getInt(table + cell * 8)
+                  val scale = (metres + 200.0) / 65535.0
+                  for (k in 0 until count(cell)) {
+                      val n = byte(at)
+                      val top = byte(at + 1) * 0.5f
+                      val ring = FloatArray(n * 2)
+                      for (i in ring.indices) {
+                          val v = buffer.getShort(at + 2 + i * 2).toInt() and 0xFFFF
+                          ring[i] = (v * scale - 100.0).toFloat()
+                      }
+                      at += 2 + n * 4
+                      Architect.building(mesh, ring, 0f, top)
+                  }
+                  return mesh
+              }
+          }
+
+          /** Buildings for a block of about 280 by 280 metres. */
+          class CityCell(
+              val tx: Int, val ty: Int, var data: ByteBuffer?, val corners: Int, val buildings: Int
+          )
+          EOF
+
           cat > MapTile.kt <<'EOF'
           package com.example.drivehome
 
@@ -908,16 +1474,18 @@ jobs:
           import kotlin.math.hypot
           import kotlin.math.ln
           import kotlin.math.max
+          import kotlin.math.min
           import kotlin.math.sin
           import kotlin.math.sinh
           import kotlin.math.tan
 
-          /** What the sky looks like right now. */
+          /** What the sky and the car's lights look like right now. */
           class DayState(
               val night: Boolean = false,
               val daylight: Float = 1f,
               val progress: Float = 0.5f,
-              val fade: Float = 1f
+              val fade: Float = 1f,
+              val lamps: Boolean = false
           )
 
           /** Converts GPS positions to zoom 14 map squares. */
@@ -937,7 +1505,7 @@ jobs:
                   return 40075016.686 * cos(lat) / SIZE
               }
 
-              fun key(x: Int, y: Int) = x.toLong() * 100_000L + y
+              fun key(x: Int, y: Int) = x.toLong() * 1_000_000L + y
           }
 
           fun turnBetween(from: Float, to: Float): Float {
@@ -980,10 +1548,18 @@ jobs:
               }
           }
 
-          /** One mapped road that decorative vehicles can drive along. */
-          class Lane(private val points: FloatArray, val width: Float, val oneWay: Boolean) {
+          /** One mapped road, with its lanes worked out from its real width. */
+          class Lane(
+              private val points: FloatArray, val width: Float, val oneWay: Boolean,
+              val parking: Boolean, val fast: Boolean
+          ) {
               private val along = FloatArray(points.size / 2)
+              private val room: Float
+              private val shift: Float
               val length: Float
+              /** Lanes in each direction. */
+              val lanes: Int
+              val laneWidth: Float
               var minX = Float.MAX_VALUE
               var maxX = -Float.MAX_VALUE
               var minZ = Float.MAX_VALUE
@@ -1002,7 +1578,29 @@ jobs:
                       if (z > maxZ) maxZ = z
                   }
                   length = along.last()
+                  if (oneWay) {
+                      room = width - if (parking) 2.1f else 0f
+                      shift = if (parking) -1.05f else 0f
+                      lanes = (room / 3f).toInt().coerceIn(1, 4)
+                      laneWidth = room / lanes
+                  } else {
+                      room = width - if (parking) 4.2f else 0f
+                      shift = 0f
+                      lanes = (room / 2f / 2.9f).toInt().coerceIn(1, 3)
+                      laneWidth = room / 2f / lanes
+                  }
               }
+
+              /** Metres to the left of the road's centre for a lane. */
+              fun offset(lane: Int): Float =
+                  if (oneWay) shift + room / 2f - (lane + 0.5f) * laneWidth else (lane + 0.5f) * laneWidth
+
+              /** Metres to the left of the centre for the line between two lanes. */
+              fun border(lane: Int): Float =
+                  if (oneWay) shift + room / 2f - lane * laneWidth else lane * laneWidth
+
+              /** Where your own car drives. */
+              val own: Float get() = if (oneWay) offset(lanes / 2) else offset(0)
 
               /** Fills in x, z and direction at a distance along the road. */
               fun at(distance: Float, out: FloatArray) {
@@ -1044,9 +1642,9 @@ jobs:
                   const val CELLS = 8
               }
 
-              /** Nearest road position, moved into the left lane: x, z, heading. */
+              /** Nearest road position, moved into your lane: x, z, heading, road width. */
               fun snap(px: Float, pz: Float, bearing: Float, moving: Boolean): FloatArray? {
-                  var best = 22f
+                  var best = 24f
                   var out: FloatArray? = null
                   for (s in segments) {
                       val dx = s[2] - s[0]
@@ -1064,7 +1662,7 @@ jobs:
                       best = d
                       val r = Math.toRadians(way.toDouble())
                       out = floatArrayOf(
-                          nx - cos(r).toFloat() * s[4], nz - sin(r).toFloat() * s[4], way
+                          nx - cos(r).toFloat() * s[4], nz - sin(r).toFloat() * s[4], way, s[5] * 2f
                       )
                   }
                   return out
@@ -1156,17 +1754,25 @@ jobs:
               }
           }
 
-          /** Turns one map square into 3D shapes, roads, names and street life. */
-          class TileReader(private val tx: Int, private val ty: Int) {
+          /** Smallest, usual and largest width in metres for a type of road. */
+          private class RoadKind(
+              val least: Float, val usual: Float, val most: Float,
+              val parking: Boolean = true, val fast: Boolean = false
+          )
+
+          /** Turns one map square into roads, parks, names and street life. */
+          class TileReader(private val tx: Int, private val ty: Int, private val pack: CityPack?) {
               private val metres = Grid.metres(ty + 0.5)
               private val parts = Array(MapTile.LAYERS) {
                   arrayOfNulls<Mesh>(MapTile.CELLS * MapTile.CELLS)
               }
-              // x1, z1, x2, z2, lane offset, half width
+              // x1, z1, x2, z2, own lane offset, half width
               private val segments = ArrayList<FloatArray>()
               private val lanes = ArrayList<Lane>()
+              // x, z, direction, type, walks
               private val props = ArrayList<FloatArray>()
               private var placed = 0
+              private var lineNumber = 0
               private val roads = ArrayList<Pair<String, FloatArray>>()
               private val places = ArrayList<Triple<String, Float, Float>>()
 
@@ -1174,23 +1780,18 @@ jobs:
                   "building", "transportation", "transportation_name", "place",
                   "landcover", "park", "water"
               )
-              private val widths = mapOf(
-                  "motorway" to 11f, "trunk" to 10.5f, "primary" to 9.5f, "secondary" to 8.5f,
-                  "tertiary" to 7.5f, "minor" to 6.5f, "service" to 4.5f, "track" to 3.5f
+              private val kinds = mapOf(
+                  "motorway" to RoadKind(9f, 11f, 15f, false, true),
+                  "trunk" to RoadKind(9f, 10.5f, 15f, false, true),
+                  "primary" to RoadKind(8f, 10.5f, 15f),
+                  "secondary" to RoadKind(7f, 9f, 13f),
+                  "tertiary" to RoadKind(6f, 7.5f, 11f),
+                  "minor" to RoadKind(3.5f, 5.5f, 9f),
+                  "service" to RoadKind(3f, 4f, 6f),
+                  "track" to RoadKind(3f, 3.5f, 4.5f)
               )
               private val areas = setOf(
                   "suburb", "quarter", "neighbourhood", "borough", "town", "village", "hamlet"
-              )
-              private val homes = arrayOf(
-                  intArrayOf(240, 222, 204), intArrayOf(226, 232, 220),
-                  intArrayOf(244, 234, 208), intArrayOf(232, 214, 206)
-              )
-              private val middles = arrayOf(
-                  intArrayOf(236, 228, 214), intArrayOf(222, 228, 234), intArrayOf(238, 220, 200)
-              )
-              private val tones = arrayOf(
-                  intArrayOf(232, 234, 236), intArrayOf(222, 225, 229),
-                  intArrayOf(238, 239, 240), intArrayOf(214, 218, 223)
               )
 
               fun read(raw: ByteArray): MapTile {
@@ -1222,6 +1823,7 @@ jobs:
                       }
                   }
                   if (name !in wanted) return
+                  if (name == "building" && pack != null) return
                   val scale = (metres / extent).toFloat()
                   for (f in features) feature(name, f, keys, values, scale)
               }
@@ -1275,15 +1877,27 @@ jobs:
                       "building" -> {
                           if (type == 3 && tags["hide_3d"] != true) {
                               val base = (tags["render_min_height"] as? Number)?.toFloat() ?: 0f
-                              val height = (tags["render_height"] as? Number)?.toFloat() ?: 5f
-                              for (ring in outlines) if (area(ring) > 8f) building(ring, base, height)
+                              val known = (tags["render_height"] as? Number)?.toFloat() ?: 5f
+                              for (ring in outlines) {
+                                  val size = Architect.area(ring)
+                                  if (size < 12f) continue
+                                  val top =
+                                      if (known > 5f) known.coerceAtMost(150f)
+                                      else Architect.guessHeight(size, Architect.seedOf(ring))
+                                  Architect.building(part(MapTile.SOLID, ring[0], ring[1]), ring, base, top)
+                              }
                           }
                       }
                       "transportation" -> {
-                          val width = widths[kind]
-                          if (type == 2 && width != null && tags["brunnel"] != "tunnel") {
+                          // Every line is counted, so it matches the measured widths.
+                          if (type == 2) {
+                              val road = kinds[kind]
                               val oneWay = (tags["oneway"] as? Number)?.toInt() == 1
-                              for (line in outlines) road(line, width, oneWay)
+                              for (line in outlines) {
+                                  val n = lineNumber++
+                                  if (road == null || tags["brunnel"] == "tunnel") continue
+                                  road(line, road, oneWay, pack?.left(n) ?: 0f, pack?.right(n) ?: 0f)
+                              }
                           }
                       }
                       "transportation_name" -> {
@@ -1301,17 +1915,17 @@ jobs:
                       }
                       "landcover" -> {
                           val color = when (kind) {
-                              "grass" -> Mesh.color(196, 214, 188)
-                              "wood" -> Mesh.color(180, 202, 174)
-                              "farmland" -> Mesh.color(212, 216, 194)
-                              "wetland" -> Mesh.color(192, 210, 200)
-                              "sand" -> Mesh.color(228, 222, 206)
+                              "grass" -> Mesh.color(182, 206, 172)
+                              "wood" -> Mesh.color(164, 192, 156)
+                              "farmland" -> Mesh.color(204, 208, 182)
+                              "wetland" -> Mesh.color(180, 202, 190)
+                              "sand" -> Mesh.color(222, 214, 194)
                               else -> 0
                           }
                           if (color != 0) land(outlines, MapTile.GREEN, color)
                       }
-                      "park" -> land(outlines, MapTile.GREEN, Mesh.color(194, 214, 186))
-                      "water" -> land(outlines, MapTile.WATER, Mesh.color(176, 204, 224))
+                      "park" -> land(outlines, MapTile.GREEN, Mesh.color(178, 206, 168))
+                      "water" -> land(outlines, MapTile.WATER, Mesh.color(162, 196, 220))
                   }
               }
 
@@ -1363,106 +1977,14 @@ jobs:
                   return parts[layer][cell] ?: Mesh().also { parts[layer][cell] = it }
               }
 
-              private fun area(p: FloatArray): Float {
-                  val n = p.size / 2
-                  if (n < 3) return 0f
-                  var sum = 0f
-                  for (i in 0 until n) {
-                      val j = (i + 1) % n
-                      sum += p[i * 2] * p[j * 2 + 1] - p[j * 2] * p[i * 2 + 1]
-                  }
-                  return sum / 2f
-              }
-
-              private fun shade(tone: IntArray, amount: Float, a: Int): Int {
-                  fun c(i: Int) = (tone[i] * amount).toInt().coerceIn(0, 255)
-                  return Mesh.color(c(0), c(1), c(2), a)
-              }
-
-              // ---- Buildings ----
-
-              private fun building(ring: FloatArray, base: Float, height: Float) {
-                  val n = ring.size / 2
-                  val seed = abs((ring[0] * 7.3f + ring[1] * 13.7f).toInt())
-                  val size = area(ring)
-                  // The map uses 5 m when the real height is unknown, so guess from the size.
-                  val top = when {
-                      height > 5f -> height.coerceAtMost(150f)
-                      size < 180f -> 3.6f + (seed % 3) * 1.8f
-                      size < 900f -> 7f + (seed % 3) * 3f
-                      else -> 10f + (seed % 3) * 3f
-                  }
-                  val home = size < 180f && top < 9f
-                  val middle = !home && size < 900f && top < 16f
-                  val tone = when {
-                      home -> homes[seed % homes.size]
-                      middle -> middles[seed % middles.size]
-                      else -> tones[seed % tones.size]
-                  }
-                  val lit = 90 + seed % 150
-                  val mesh = part(MapTile.SOLID, ring[0], ring[1])
-                  for (i in 0 until n) {
-                      val j = (i + 1) % n
-                      val x1 = ring[i * 2]
-                      val z1 = ring[i * 2 + 1]
-                      val x2 = ring[j * 2]
-                      val z2 = ring[j * 2 + 1]
-                      val long = hypot(x2 - x1, z2 - z1)
-                      if (long < 0.2f) continue
-                      val light = 0.90f + 0.08f * (z2 - z1) / long + 0.04f * (x1 - x2) / long
-                      val low = shade(tone, light * 0.9f, lit)
-                      val high = shade(tone, light, lit)
-                      mesh.v(x1, base, z1, low)
-                      mesh.v(x2, base, z2, low)
-                      mesh.v(x2, top, z2, high)
-                      mesh.v(x1, base, z1, low)
-                      mesh.v(x2, top, z2, high)
-                      mesh.v(x1, top, z1, high)
-                  }
-                  if ((home || middle) && seed % 2 == 0) {
-                      var cx = 0f
-                      var cz = 0f
-                      for (i in 0 until n) {
-                          cx += ring[i * 2] / n
-                          cz += ring[i * 2 + 1] / n
-                      }
-                      if (home) roofBox(mesh, cx, top, cz, 1.4f, 1.3f, intArrayOf(70, 120, 170))
-                      else roofBox(mesh, cx, top, cz, 3f, 2.4f, tone)
-                  }
-                  if (n <= 60) {
-                      val roof = shade(tone, 0.97f, 0)
-                      triangles(ring) { i -> mesh.v(ring[i * 2], top, ring[i * 2 + 1], roof) }
-                  }
-              }
-
-              private fun roofBox(
-                  mesh: Mesh, x: Float, y: Float, z: Float, width: Float, height: Float, tone: IntArray
-              ) {
-                  val a = width / 2f
-                  val xs = floatArrayOf(x - a, x + a, x + a, x - a)
-                  val zs = floatArrayOf(z - a, z - a, z + a, z + a)
-                  for (i in 0 until 4) {
-                      val j = (i + 1) % 4
-                      val color = shade(tone, if (i % 2 == 0) 0.85f else 0.94f, 0)
-                      mesh.v(xs[i], y, zs[i], color)
-                      mesh.v(xs[j], y, zs[j], color)
-                      mesh.v(xs[j], y + height, zs[j], color)
-                      mesh.v(xs[i], y, zs[i], color)
-                      mesh.v(xs[j], y + height, zs[j], color)
-                      mesh.v(xs[i], y + height, zs[i], color)
-                  }
-                  val top = shade(tone, 1f, 0)
-                  for (i in intArrayOf(0, 1, 2, 0, 2, 3)) mesh.v(xs[i], y + height, zs[i], top)
-              }
-
               // ---- Parks and water ----
 
               private fun land(outlines: List<FloatArray>, layer: Int, color: Int) {
                   for (full in outlines) {
-                      if (area(full) < 20f) continue
-                      val ring = thin(full, 300)
+                      if (Architect.area(full) < 20f) continue
+                      val ring = thin(full, 200)
                       val mesh = part(layer, 0f, 0f)
-                      triangles(ring) { i -> mesh.v(ring[i * 2], 0f, ring[i * 2 + 1], color) }
+                      Architect.triangles(ring) { i -> mesh.v(ring[i * 2], 0f, ring[i * 2 + 1], color) }
                   }
               }
 
@@ -1478,67 +2000,49 @@ jobs:
                   return kept.toFloatArray()
               }
 
-              /** Cuts an outline into triangles by clipping corners. */
-              private fun triangles(p: FloatArray, corner: (Int) -> Unit) {
-                  val left = ArrayList<Int>()
-                  for (i in 0 until p.size / 2) left.add(i)
-
-                  fun side(a: Int, b: Int, c: Int): Float =
-                      (p[b * 2] - p[a * 2]) * (p[c * 2 + 1] - p[a * 2 + 1]) -
-                          (p[b * 2 + 1] - p[a * 2 + 1]) * (p[c * 2] - p[a * 2])
-
-                  var i = 0
-                  var misses = 0
-                  while (left.size > 3 && misses <= left.size) {
-                      val n = left.size
-                      val at = i % n
-                      val a = left[(at + n - 1) % n]
-                      val b = left[at]
-                      val c = left[(at + 1) % n]
-                      var clear = side(a, b, c) > 0f
-                      if (clear) {
-                          for (q in left) {
-                              if (q == a || q == b || q == c) continue
-                              if (side(a, b, q) >= 0f && side(b, c, q) >= 0f && side(c, a, q) >= 0f) {
-                                  clear = false
-                                  break
-                              }
-                          }
-                      }
-                      if (clear) {
-                          corner(a)
-                          corner(b)
-                          corner(c)
-                          left.removeAt(at)
-                          misses = 0
-                      } else {
-                          i++
-                          misses++
-                      }
-                  }
-                  if (left.size == 3) for (q in left) corner(q)
-              }
-
               // ---- Roads ----
 
-              private fun road(line: FloatArray, width: Float, oneWay: Boolean) {
-                  val major = width >= 7.5f
-                  val wide = width >= 6f
+              private fun road(
+                  line: FloatArray, kind: RoadKind, oneWay: Boolean, left: Float, right: Float
+              ) {
+                  if (line.size < 4) return
+
+                  // Use the real space between the buildings when it was measured.
+                  val free = when {
+                      left > 0f && right > 0f -> if (oneWay) min(left, right) * 2f else left + right
+                      left > 0f -> left * 2f
+                      right > 0f -> right * 2f
+                      else -> 0f
+                  }
+                  val width: Float
+                  val foot: Float
+                  if (free > 0f) {
+                      foot = when {
+                          free > 15f -> 2.4f
+                          free > 10f -> 1.6f
+                          free > 7f -> 0.9f
+                          else -> 0f
+                      }
+                      width = (free - foot * 2f - 0.6f).coerceIn(kind.least, kind.most)
+                  } else {
+                      width = kind.usual
+                      foot = when {
+                          width >= 9f -> 2.2f
+                          width >= 7f -> 1.6f
+                          width >= 5f -> 0.9f
+                          else -> 0f
+                      }
+                  }
+
+                  val lane = Lane(line, width, oneWay, kind.parking && width >= 8.5f, kind.fast)
+                  if (width >= 4f && lane.length >= 40f) lanes.add(lane)
+
+                  val major = width >= 7f
                   val layer = if (major) MapTile.MAJOR else MapTile.MINOR
-                  if (wide) {
-                      val lane = Lane(line, width, oneWay)
-                      if (lane.length >= 60f) lanes.add(lane)
-                  }
-                  val color = if (major) Mesh.color(176, 182, 189) else Mesh.color(190, 195, 201)
-                  val kerb = Mesh.color(230, 233, 236)
-                  val white = Mesh.color(255, 255, 255)
-                  val offset = when {
-                      oneWay -> 0f
-                      width >= 8.5f -> width * 0.125f
-                      else -> width / 4f
-                  }
-                  var dash = 0f
-                  var spot = 12f
+                  val color = if (major) Mesh.color(158, 165, 173) else Mesh.color(172, 178, 185)
+                  val kerb = Mesh.color(226, 229, 232)
+                  var spot = 10f
+
                   for (i in 0..line.size - 4 step 2) {
                       val x1 = line[i]
                       val z1 = line[i + 1]
@@ -1546,13 +2050,13 @@ jobs:
                       val dz = line[i + 3] - z1
                       val long = hypot(dx, dz)
                       if (long < 0.3f) continue
-                      segments.add(floatArrayOf(x1, z1, line[i + 2], line[i + 3], offset, width / 2f))
+                      segments.add(floatArrayOf(x1, z1, line[i + 2], line[i + 3], lane.own, width / 2f))
 
                       while (spot < long) {
                           placeProp(
-                              x1 + dx * spot / long, z1 + dz * spot / long, dx / long, dz / long, width
+                              x1 + dx * spot / long, z1 + dz * spot / long, dx / long, dz / long, lane, foot
                           )
-                          spot += if (major) 22f else 30f
+                          spot += if (major) 18f else 26f
                       }
                       spot -= long
 
@@ -1564,22 +2068,48 @@ jobs:
                           val az = z1 + dz * a
                           val bx = x1 + dx * b
                           val bz = z1 + dz * b
-                          if (wide) {
-                              strip(MapTile.KERB, ax, az, bx, bz, width + 3.2f, width * 0.25f, kerb)
+                          if (foot > 0f) {
+                              strip(MapTile.KERB, ax, az, bx, bz, width + foot * 2f, width * 0.25f, kerb)
                           }
                           strip(layer, ax, az, bx, bz, width, width * 0.25f, color)
                       }
-                      if (major) {
-                          while (dash < long) {
-                              val end = (dash + 3f).coerceAtMost(long)
-                              strip(
-                                  MapTile.DASH, x1 + dx * dash / long, z1 + dz * dash / long,
-                                  x1 + dx * end / long, z1 + dz * end / long, 0.18f, 0f, white
-                              )
-                              dash += 9f
-                          }
-                          dash -= long
+                  }
+
+                  // Lane lines depend on how many lanes fit.
+                  if (oneWay) {
+                      for (i in 1 until lane.lanes) marking(line, lane.border(i), true)
+                  } else if (width >= 5.5f) {
+                      marking(line, 0f, lane.lanes == 1)
+                      for (i in 1 until lane.lanes) {
+                          marking(line, lane.border(i), true)
+                          marking(line, -lane.border(i), true)
                       }
+                  }
+              }
+
+              private fun marking(line: FloatArray, side: Float, dashed: Boolean) {
+                  val white = Mesh.color(255, 255, 255)
+                  var next = 0f
+                  for (i in 0..line.size - 4 step 2) {
+                      val dx = line[i + 2] - line[i]
+                      val dz = line[i + 3] - line[i + 1]
+                      val long = hypot(dx, dz)
+                      if (long < 0.3f) continue
+                      val ux = dx / long
+                      val uz = dz / long
+                      val x = line[i] + uz * side
+                      val z = line[i + 1] - ux * side
+                      val gap = if (dashed) 9f else 60f
+                      val size = if (dashed) 3f else 60f
+                      while (next < long) {
+                          val end = min(next + size, long)
+                          strip(
+                              MapTile.DASH, x + ux * next, z + uz * next, x + ux * end, z + uz * end,
+                              0.16f, 0f, white
+                          )
+                          next += gap
+                      }
+                      next = if (dashed) next - long else 0f
                   }
               }
 
@@ -1606,30 +2136,49 @@ jobs:
                   mesh.v(ax + sx, 0f, az + sz, color)
               }
 
-              // ---- People and street lights ----
+              // ---- People, street lights and parked vehicles ----
 
-              /** Stands a person or street light on the footpath, never on the road. */
-              private fun placeProp(x: Float, z: Float, ux: Float, uz: Float, width: Float) {
-                  if (width < 6f) return
+              private fun placeProp(x: Float, z: Float, ux: Float, uz: Float, lane: Lane, foot: Float) {
+                  val width = lane.width
+                  if (width < 4.5f) return
                   val n = placed++
                   val seed = abs((x * 3.1f + z * 7.7f).toInt()) + n
                   val side = if (n % 2 == 0) 1f else -1f
-                  val major = width >= 7.5f
-                  val type = when {
-                      major && n % 4 < 2 -> Props.LIGHT
-                      !major && n % 5 == 0 -> Props.LIGHT
-                      else -> Props.MAN + seed % 4
+                  val slot = n % 6
+                  val leftOnly = lane.oneWay && side < 0f
+
+                  val type: Int
+                  val gap: Float
+                  if (width >= 6f && (slot == 0 || slot == 5)) {
+                      type = Props.LIGHT
+                      gap = width / 2f + 0.35f
+                  } else if (lane.parking && !leftOnly && (slot == 2 || slot == 3)) {
+                      type = Props.PARKED[seed % Props.PARKED.size]
+                      gap = width / 2f - Props.half(type) - 0.15f
+                  } else if (!lane.parking && !lane.fast && !leftOnly && slot == 3 && width >= 5f) {
+                      type = Props.MOTORBIKE
+                      gap = width / 2f - 0.45f
+                  } else {
+                      if (lane.fast && slot != 1) return
+                      type = Props.MAN + seed % 4
+                      gap = width / 2f + max(0.35f, foot / 2f)
                   }
-                  val gap = width / 2f + Props.gap(type)
+
                   var way = Math.toDegrees(atan2(ux, -uz).toDouble()).toFloat()
                   if (side < 0f) way += 180f
-                  props.add(floatArrayOf(x + uz * gap * side, z - ux * gap * side, way, type.toFloat()))
+                  val walks = Props.isPerson(type) && seed % 5 < 2
+                  if (Props.isPerson(type) && !walks) way += (seed % 4) * 90f
+                  props.add(
+                      floatArrayOf(
+                          x + uz * gap * side, z - ux * gap * side, way, type.toFloat(), if (walks) 1f else 0f
+                      )
+                  )
               }
 
               private fun roadCell(x: Float, z: Float): Int =
                   (floor(x / 64f).toInt() + 100) * 1000 + floor(z / 64f).toInt() + 100
 
-              /** Removes anyone who would end up standing on another road. */
+              /** Removes anything that would block another road. */
               private fun clearProps(): List<FloatArray> {
                   val near = HashMap<Int, ArrayList<FloatArray>>()
                   for (s in segments) {
@@ -1643,11 +2192,12 @@ jobs:
                       }
                   }
                   return props.filter { p ->
-                      offRoad(p[0], p[1], Props.half(p[3].toInt()) + 0.3f, near)
+                      val vehicle = p[3] >= Props.CAR
+                      isClear(p[0], p[1], if (vehicle) -1.3f else 0.15f, near)
                   }
               }
 
-              private fun offRoad(
+              private fun isClear(
                   x: Float, z: Float, room: Float, near: Map<Int, List<FloatArray>>
               ): Boolean {
                   for (ox in floatArrayOf(-8f, 8f)) {
@@ -1701,19 +2251,25 @@ jobs:
           import java.io.IOException
           import java.net.HttpURLConnection
           import java.net.URL
+          import java.util.Collections
           import java.util.concurrent.ConcurrentHashMap
           import java.util.concurrent.Executors
 
           /** Finds map squares: inside the app first, then saved ones, then the internet. */
           class MapStore(private val context: Context) {
               private val worker = Executors.newSingleThreadExecutor()
-              private val ready: MutableMap<Long, MapTile> = ConcurrentHashMap()
+              private val tiles: MutableMap<Long, MapTile> = ConcurrentHashMap()
               private val retryAt: MutableMap<Long, Long> = ConcurrentHashMap()
+              private val cells: MutableMap<Long, CityCell> = ConcurrentHashMap()
+              private val asked: MutableSet<Long> = Collections.synchronizedSet(HashSet<Long>())
               private var template: String? = null
 
-              fun get(x: Int, y: Int): MapTile? {
+              // Only used by the worker
+              private val packs = LinkedHashMap<Long, CityPack?>()
+
+              fun tile(x: Int, y: Int): MapTile? {
                   val key = Grid.key(x, y)
-                  val tile = ready[key]
+                  val tile = tiles[key]
                   if (tile != null) return tile
 
                   val now = SystemClock.elapsedRealtime()
@@ -1722,24 +2278,72 @@ jobs:
                   worker.execute {
                       try {
                           val data = read(x, y)
-                          if (data != null) ready[key] = TileReader(x, y).read(data)
+                          if (data != null) tiles[key] = TileReader(x, y, pack(x, y)).read(data)
                       } catch (e: Exception) {
                           // No map for this square. It is tried again in a minute.
                       } catch (e: OutOfMemoryError) {
-                          ready.clear()
+                          packs.clear()
                       }
                   }
                   return null
               }
 
-              fun keep(needed: Set<Long>) {
-                  ready.keys.retainAll(needed)
-                  retryAt.keys.retainAll(needed)
+              /** Buildings for one small block. Eight blocks fit along each map square. */
+              fun cell(x: Int, y: Int): CityCell? {
+                  val key = Grid.key(x, y)
+                  val cell = cells[key]
+                  if (cell != null) return cell
+                  if (!asked.add(key)) return null
+                  worker.execute {
+                      try {
+                          cells[key] = buildCell(x, y)
+                      } catch (e: Exception) {
+                          cells[key] = CityCell(x shr 3, y shr 3, null, 0, 0)
+                      } catch (e: OutOfMemoryError) {
+                          packs.clear()
+                      }
+                  }
+                  return null
+              }
+
+              private fun buildCell(x: Int, y: Int): CityCell {
+                  val tx = x shr 3
+                  val ty = y shr 3
+                  val index = (y and 7) * 8 + (x and 7)
+                  val pack = pack(tx, ty) ?: return CityCell(tx, ty, null, 0, 0)
+                  val mesh = pack.build(index, Grid.metres(ty + 0.5))
+                  val corners = mesh.size / 16
+                  if (corners == 0) return CityCell(tx, ty, null, 0, 0)
+                  return CityCell(tx, ty, mesh.direct(), corners, pack.count(index))
+              }
+
+              private fun pack(x: Int, y: Int): CityPack? {
+                  val key = Grid.key(x, y)
+                  if (packs.containsKey(key)) return packs[key]
+                  val pack = try {
+                      CityPack(context.assets.open("tiles/b_${x}_$y.bin").use { it.readBytes() })
+                  } catch (e: IOException) {
+                      null
+                  } catch (e: IllegalArgumentException) {
+                      null
+                  }
+                  if (packs.size >= 4) packs.remove(packs.keys.first())
+                  packs[key] = pack
+                  return pack
+              }
+
+              fun keep(neededTiles: Set<Long>, neededCells: Set<Long>) {
+                  tiles.keys.retainAll(neededTiles)
+                  retryAt.keys.retainAll(neededTiles)
+                  cells.keys.retainAll(neededCells)
+                  asked.retainAll(neededCells)
               }
 
               fun clear() {
-                  ready.clear()
+                  tiles.clear()
                   retryAt.clear()
+                  cells.clear()
+                  asked.clear()
               }
 
               private fun read(x: Int, y: Int): ByteArray? {
@@ -1772,7 +2376,7 @@ jobs:
                   val link = URL(address).openConnection() as HttpURLConnection
                   link.connectTimeout = 10_000
                   link.readTimeout = 20_000
-                  link.setRequestProperty("User-Agent", "DriveHome/2.0")
+                  link.setRequestProperty("User-Agent", "DriveHome/3.0")
                   try {
                       if (link.responseCode != 200) throw IOException("Status ${link.responseCode}")
                       return link.inputStream.use { it.readBytes() }
@@ -1807,6 +2411,7 @@ jobs:
           import kotlin.math.floor
           import kotlin.math.hypot
           import kotlin.math.min
+          import kotlin.math.roundToInt
           import kotlin.math.sin
 
           /** Draws the sky, roads, buildings and street life around the car. */
@@ -1817,12 +2422,17 @@ jobs:
                   val speed: Float, val bearing: Float?, val time: Long
               )
               private class Loaded(val tile: MapTile, val buffer: Int)
+              private class Block(
+                  val x: Int, val y: Int, val tx: Int, val ty: Int,
+                  val buffer: Int, val corners: Int, val buildings: Int
+              )
               private class Part(val start: Int, val count: Int)
 
               private companion object {
                   const val CAMERA_HEIGHT = 4.2f
                   const val CAMERA_BACK = 10f
-                  const val VIEW_METRES = 260.0
+                  const val VIEW_METRES = 200.0
+                  const val SCALE = 0.65f
 
                   const val VERTEX = """
                       uniform mat4 uProj;
@@ -1858,13 +2468,13 @@ jobs:
                               * clamp(1.4 - abs(vEye.x) / (1.2 + 0.22 * ahead), 0.0, 1.0)
                               * clamp(ahead / 6.0, 0.0, 1.0)
                               * clamp(1.0 - ahead / 55.0, 0.0, 1.0);
-                          vec3 light = min(uLight + beam * vec3(1.0, 0.92, 0.72), vec3(1.15));
+                          vec3 light = min(uLight + beam * vec3(1.0, 0.92, 0.72), vec3(1.1));
                           vec3 c = vColor * light;
                           float glass = step(0.01, vWall.y) * step(0.62, fract(vWall.x / 3.2))
-                              * clamp(1.5 - d / 120.0, 0.0, 1.0);
-                          vec3 pane = mix(c * 0.93, vec3(0.62, 0.55, 0.42) * vWall.y, uNight);
+                              * clamp(1.5 - d / 110.0, 0.0, 1.0);
+                          vec3 pane = mix(c * 0.84, vec3(0.80, 0.68, 0.46) * vWall.y, uNight);
                           c = mix(c, pane, glass);
-                          c = mix(c, uFog, clamp((d - 70.0) / 180.0, 0.0, 1.0));
+                          c = mix(c, uFog, clamp((d - 70.0) / 130.0, 0.0, 1.0));
                           gl_FragColor = vec4(c, uAlpha);
                       }
                   """
@@ -1872,10 +2482,10 @@ jobs:
                   fun rgb(r: Int, g: Int, b: Int) = floatArrayOf(r / 255f, g / 255f, b / 255f)
 
                   // Night, dusk, day
-                  val TOP = arrayOf(rgb(10, 13, 18), rgb(110, 106, 134), rgb(192, 209, 224))
-                  val HORIZON = arrayOf(rgb(22, 26, 32), rgb(231, 180, 143), rgb(238, 241, 244))
+                  val TOP = arrayOf(rgb(10, 13, 18), rgb(110, 106, 134), rgb(178, 200, 220))
+                  val HORIZON = arrayOf(rgb(24, 29, 37), rgb(231, 180, 143), rgb(232, 237, 241))
                   val LIGHT = arrayOf(
-                      floatArrayOf(.22f, .24f, .29f), floatArrayOf(.86f, .76f, .74f), floatArrayOf(1f, 1f, 1f)
+                      floatArrayOf(.30f, .33f, .40f), floatArrayOf(.84f, .74f, .72f), floatArrayOf(1f, 1f, 1f)
                   )
                   val SUN = rgb(255, 200, 96)
                   val MOON = rgb(230, 236, 240)
@@ -1896,14 +2506,23 @@ jobs:
 
               var onPlace: (String, String) -> Unit = { _, _ -> }
               @Volatile var day = DayState()
+              /** 0 = no street life, 1 = calm, 2 = busy. */
+              @Volatile var life = 1
+              /** Plain-language details for the status page. */
+              @Volatile var report = "Waiting for GPS"
+                  private set
               @Volatile private var fix: Fix? = null
 
               private val store = MapStore(context.applicationContext)
               private val loaded = HashMap<Long, Loaded>()
+              private val blocks = HashMap<Long, Block>()
+              private val neededTiles = HashSet<Long>()
+              private val neededCells = HashSet<Long>()
 
               // Car position
               private var usedFix: Fix? = null
               private var started = false
+              private var farFixes = 0
               private var posX = 0.0
               private var posY = 0.0
               private var errX = 0.0
@@ -1913,12 +2532,15 @@ jobs:
               private var heading = 0f
               private var goalHeading = 0f
               private var travelled = 0f
+              private var roadWidth = 0f
               private var namedAt = 0L
               private var syncedAt = 0L
               private var lastFrame = 0L
               private var drift = 0.1f
               private var hour = 12
               private var hourAt = 0L
+              private var frames = 0
+              private var countedAt = 0L
 
               // Graphics
               private var w = 1f
@@ -1935,7 +2557,6 @@ jobs:
               private var shapes = 0
               private var skyBuffer = 0
               private var models = 0
-              private var skyDay: DayState? = null
               private var disc = Part(0, 0)
               private var cloud = Part(0, 0)
               private var ground = Part(0, 0)
@@ -1945,6 +2566,14 @@ jobs:
               private val flat = FloatArray(16)
               private val view = FloatArray(16)
               private val moved = FloatArray(16)
+              private val spot = FloatArray(4)
+
+              // Colours, worked out only when the time of day changes
+              private var skyDay: DayState? = null
+              private var light = FloatArray(3)
+              private var fog = FloatArray(3)
+              private var behindMoon = FloatArray(3)
+              private var cloudColor = FloatArray(3)
 
               init {
                   setEGLContextClientVersion(2)
@@ -1957,15 +2586,14 @@ jobs:
               override fun onSizeChanged(newW: Int, newH: Int, oldW: Int, oldH: Int) {
                   super.onSizeChanged(newW, newH, oldW, oldH)
                   if (newW > 0 && newH > 0) {
-                      holder.setFixedSize((newW * 0.75f).toInt(), (newH * 0.75f).toInt())
+                      holder.setFixedSize((newW * SCALE).toInt(), (newH * SCALE).toInt())
                   }
               }
 
               fun onFix(lat: Double, lng: Double, metresPerSecond: Float, bearing: Float?) {
                   fix = Fix(
-                      Grid.x(lng), Grid.y(lat), lat, lng,
-                      if (metresPerSecond < 0.8f) 0f else metresPerSecond,
-                      bearing, SystemClock.elapsedRealtime()
+                      Grid.x(lng), Grid.y(lat), lat, lng, metresPerSecond, bearing,
+                      SystemClock.elapsedRealtime()
                   )
               }
 
@@ -1973,6 +2601,7 @@ jobs:
 
               override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
                   loaded.clear()
+                  blocks.clear()
                   store.clear()
                   skyDay = null
                   skyBuffer = 0
@@ -2009,9 +2638,11 @@ jobs:
                   h = height.toFloat()
                   GLES20.glViewport(0, 0, width, height)
                   val lens = w * 0.65f
+                  // Nothing closer than 5 metres to the camera is drawn.
+                  val near = 5f
                   Matrix.frustumM(
-                      projection, 0, -w / 2f / lens, w / 2f / lens,
-                      -h * 0.64f / lens, h * 0.36f / lens, 1f, 420f
+                      projection, 0, -w / 2f / lens * near, w / 2f / lens * near,
+                      -h * 0.64f / lens * near, h * 0.36f / lens * near, near, 330f
                   )
                   Matrix.orthoM(flat, 0, 0f, w, h, 0f, -1f, 1f)
                   skyDay = null
@@ -2028,6 +2659,10 @@ jobs:
                   GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, id[0])
                   GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, bytes, data, GLES20.GL_STATIC_DRAW)
                   return id[0]
+              }
+
+              private fun deleteBuffer(id: Int) {
+                  if (id != 0) GLES20.glDeleteBuffers(1, intArrayOf(id), 0)
               }
 
               private fun bind(buffer: Int) {
@@ -2053,18 +2688,18 @@ jobs:
                       return Part(from, m.size / 16 - from)
                   }
                   disc = part {
-                      for (i in 0 until 28) {
-                          val a = 2 * PI * i / 28
-                          val b = 2 * PI * (i + 1) / 28
+                      for (i in 0 until 24) {
+                          val a = 2 * PI * i / 24
+                          val b = 2 * PI * (i + 1) / 24
                           m.v(0f, 0f, 0f, 0)
                           m.v(cos(a).toFloat(), sin(a).toFloat(), 0f, 0)
                           m.v(cos(b).toFloat(), sin(b).toFloat(), 0f, 0)
                       }
                   }
                   cloud = part {
-                      for (i in 0 until 60) {
-                          val a = 2 * PI * i / 60
-                          val b = 2 * PI * (i + 1) / 60
+                      for (i in 0 until 48) {
+                          val a = 2 * PI * i / 48
+                          val b = 2 * PI * (i + 1) / 48
                           val ra = cloudEdge(a)
                           val rb = cloudEdge(b)
                           m.v(0f, 0f, 0f, 0)
@@ -2072,14 +2707,14 @@ jobs:
                           m.v(cos(b).toFloat() * rb, sin(b).toFloat() * rb, 0f, 0)
                       }
                   }
-                  ground = part { quad(m, -600f, 14f, 600f, -430f, Mesh.color(214, 218, 222)) }
+                  ground = part { quad(m, -500f, 14f, 500f, -330f, Mesh.color(202, 207, 212)) }
                   road = part {
-                      quad(m, -4.8f, 14f, 9.2f, -430f, Mesh.color(230, 233, 236))
-                      quad(m, -2.8f, 14f, 7.2f, -430f, Mesh.color(176, 182, 189))
+                      quad(m, -4.8f, 14f, 9.2f, -330f, Mesh.color(226, 229, 232))
+                      quad(m, -2.8f, 14f, 7.2f, -330f, Mesh.color(158, 165, 173))
                   }
                   dashes = part {
                       var z = 9f
-                      while (z > -300f) {
+                      while (z > -200f) {
                           quad(m, 2.11f, z, 2.29f, z - 3f, Mesh.color(255, 255, 255))
                           z -= 9f
                       }
@@ -2112,13 +2747,32 @@ jobs:
                   lastFrame = now
                   move(now, dt)
                   loadMaps(now)
-                  drift = (drift + dt * (0.010f + speed * 3.6f * 0.0002f)) % 10f
+                  drift = (drift + dt * (0.004f + speed * 3.6f * 0.0002f)) % 10f
 
                   val d = day
+                  if (d !== skyDay) prepareColors(d)
                   GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
                   GLES20.glDisable(GLES20.GL_DEPTH_TEST)
                   drawSky(d)
                   drawWorld(d)
+                  count(now)
+              }
+
+              private fun count(now: Long) {
+                  frames++
+                  if (now - countedAt < 3000L) return
+                  val rate = frames * 1000f / (now - countedAt)
+                  countedAt = now
+                  frames = 0
+                  var near = 0
+                  for (b in blocks.values) near += b.buildings
+                  report = if (!started) "Waiting for GPS" else String.format(
+                      Locale.ENGLISH,
+                      "Map squares loaded: %d\nBuildings nearby: %d\nRoad width here: %s\nPictures per second: %d",
+                      loaded.size, near,
+                      if (roadWidth > 0f) "%.1f m".format(Locale.ENGLISH, roadWidth) else "not on a mapped road",
+                      rate.roundToInt()
+                  )
               }
 
               private fun move(now: Long, dt: Float) {
@@ -2129,7 +2783,7 @@ jobs:
                   }
                   val goal = if (now - f.time < 4000L) f.speed else 0f
                   speed += (goal - speed) * min(1f, dt * 2f)
-                  if (goal == 0f && speed < 0.3f) speed = 0f
+                  if (goal == 0f && speed < 0.4f) speed = 0f
                   heading = (heading + turnBetween(heading, goalHeading) * min(1f, dt * 2.5f)) % 360f
 
                   val r = Math.toRadians(heading.toDouble())
@@ -2144,7 +2798,7 @@ jobs:
 
               private fun accept(f: Fix, now: Long) {
                   metres = Grid.metres(f.y)
-                  val moving = f.speed > 1f
+                  val moving = f.speed > 0f
                   val bearing = f.bearing
                   var way = if (moving && bearing != null) bearing else goalHeading
                   var x = f.x
@@ -2152,29 +2806,39 @@ jobs:
                   val tx = floor(f.x).toInt()
                   val ty = floor(f.y).toInt()
                   val tile = loaded[Grid.key(tx, ty)]?.tile
-                  if (tile != null) {
-                      val hit = tile.snap(
-                          ((x - tx) * tile.metres).toFloat(), ((y - ty) * tile.metres).toFloat(), way, moving
-                      )
-                      if (hit != null) {
-                          x = tx + hit[0] / tile.metres
-                          y = ty + hit[1] / tile.metres
-                          way = hit[2]
-                      }
-                  }
-                  goalHeading = way
 
-                  val gap = hypot(x - posX, y - posY) * metres
-                  if (!started || gap > 80.0) {
-                      posX = x
-                      posY = y
-                      errX = 0.0
-                      errY = 0.0
-                      heading = way
-                      started = true
-                  } else if (moving || gap > 25.0) {
-                      errX = x - posX
-                      errY = y - posY
+                  // While parked, GPS wanders. Only react if it is clearly somewhere else.
+                  val away = hypot(x - posX, y - posY) * metres
+                  farFixes = if (away > 60.0) farFixes + 1 else 0
+                  val react = !started || moving || farFixes >= 4 || (roadWidth == 0f && tile != null)
+
+                  if (react) {
+                      roadWidth = 0f
+                      if (tile != null) {
+                          val hit = tile.snap(
+                              ((x - tx) * tile.metres).toFloat(), ((y - ty) * tile.metres).toFloat(),
+                              way, moving
+                          )
+                          if (hit != null) {
+                              x = tx + hit[0] / tile.metres
+                              y = ty + hit[1] / tile.metres
+                              way = hit[2]
+                              roadWidth = hit[3]
+                          }
+                      }
+                      goalHeading = way
+                      val gap = hypot(x - posX, y - posY) * metres
+                      if (!started || gap > 80.0) {
+                          posX = x
+                          posY = y
+                          errX = 0.0
+                          errY = 0.0
+                          heading = way
+                          started = true
+                      } else {
+                          errX = x - posX
+                          errY = y - posY
+                      }
                   }
 
                   if (namedAt == 0L || now - namedAt > 2000L) {
@@ -2185,37 +2849,63 @@ jobs:
                                   ((f.x - tx) * tile.metres).toFloat(), ((f.y - ty) * tile.metres).toFloat()
                               )
                           } else {
-                              String.format(Locale.ENGLISH, "%.4f, %.4f", f.lat, f.lng) to "Map not loaded"
+                              String.format(Locale.ENGLISH, "%.4f, %.4f", f.lat, f.lng) to "Loading map"
                           }
                       post { onPlace(name.first, name.second) }
                   }
               }
 
               private fun loadMaps(now: Long) {
-                  if (!started || now - syncedAt < 400L) return
+                  if (!started || now - syncedAt < 150L) return
                   syncedAt = now
                   val reach = VIEW_METRES / metres
-                  val needed = HashSet<Long>()
+                  neededTiles.clear()
+                  neededCells.clear()
                   var uploaded = false
-                  for (sx in intArrayOf(-1, 1)) {
-                      for (sy in intArrayOf(-1, 1)) {
-                          val x = floor(posX + sx * reach).toInt()
-                          val y = floor(posY + sy * reach).toInt()
+
+                  for (x in floor(posX - reach).toInt()..floor(posX + reach).toInt()) {
+                      for (y in floor(posY - reach).toInt()..floor(posY + reach).toInt()) {
                           val key = Grid.key(x, y)
-                          if (!needed.add(key) || uploaded || loaded.containsKey(key)) continue
-                          val tile = store.get(x, y) ?: continue
+                          neededTiles.add(key)
+                          if (uploaded || loaded.containsKey(key)) continue
+                          val tile = store.tile(x, y) ?: continue
                           val data = tile.mesh ?: continue
                           loaded[key] = Loaded(tile, uploadBytes(data, data.capacity()))
                           tile.mesh = null
                           uploaded = true
                       }
                   }
-                  val old = loaded.keys.filter { it !in needed }
-                  for (key in old) {
-                      val gone = loaded.remove(key) ?: continue
-                      GLES20.glDeleteBuffers(1, intArrayOf(gone.buffer), 0)
+                  for (x in floor((posX - reach) * 8).toInt()..floor((posX + reach) * 8).toInt()) {
+                      for (y in floor((posY - reach) * 8).toInt()..floor((posY + reach) * 8).toInt()) {
+                          val key = Grid.key(x, y)
+                          neededCells.add(key)
+                          if (uploaded || blocks.containsKey(key)) continue
+                          val cell = store.cell(x, y) ?: continue
+                          val data = cell.data
+                          val buffer = if (data == null) 0 else uploadBytes(data, cell.corners * 16)
+                          cell.data = null
+                          blocks[key] = Block(x, y, cell.tx, cell.ty, buffer, cell.corners, cell.buildings)
+                          uploaded = data != null
+                      }
                   }
-                  store.keep(needed)
+
+                  val tiles = loaded.entries.iterator()
+                  while (tiles.hasNext()) {
+                      val e = tiles.next()
+                      if (e.key !in neededTiles) {
+                          deleteBuffer(e.value.buffer)
+                          tiles.remove()
+                      }
+                  }
+                  val old = blocks.entries.iterator()
+                  while (old.hasNext()) {
+                      val e = old.next()
+                      if (e.key !in neededCells) {
+                          deleteBuffer(e.value.buffer)
+                          old.remove()
+                      }
+                  }
+                  store.keep(neededTiles, neededCells)
               }
 
               // ---- Sky ----
@@ -2230,11 +2920,41 @@ jobs:
                   (c[0] * 255).toInt(), (c[1] * 255).toInt(), (c[2] * 255).toInt()
               )
 
-              private fun drawSky(d: DayState) {
+              private fun moonHeight(d: DayState): Float {
+                  val line = h * 0.36f
+                  return line - sin(PI * d.progress).toFloat() * (line - h * 0.19f)
+              }
+
+              private fun prepareColors(d: DayState) {
+                  skyDay = d
                   val top = blend(TOP, d.daylight)
                   val low = blend(HORIZON, d.daylight)
                   val line = h * 0.36f
+                  light = blend(LIGHT, d.daylight)
+                  fog = low
+                  behindMoon = mix(top, low, (moonHeight(d) / line).coerceIn(0f, 1f))
+                  cloudColor = mix(CLOUD_DUSK, CLOUD_DAY, (d.daylight * 2f - 1f).coerceIn(0f, 1f))
 
+                  deleteBuffer(skyBuffer)
+                  val m = Mesh()
+                  val a = pack(top)
+                  val b = pack(low)
+                  m.v(0f, 0f, 0f, a)
+                  m.v(w, 0f, 0f, a)
+                  m.v(w, line, 0f, b)
+                  m.v(0f, 0f, 0f, a)
+                  m.v(w, line, 0f, b)
+                  m.v(0f, line, 0f, b)
+                  m.v(0f, line, 0f, b)
+                  m.v(w, line, 0f, b)
+                  m.v(w, h, 0f, b)
+                  m.v(0f, line, 0f, b)
+                  m.v(w, h, 0f, b)
+                  m.v(0f, h, 0f, b)
+                  skyBuffer = uploadMesh(m)
+              }
+
+              private fun drawSky(d: DayState) {
                   GLES20.glUniformMatrix4fv(uProj, 1, false, flat, 0)
                   Matrix.setIdentityM(view, 0)
                   GLES20.glUniformMatrix4fv(uView, 1, false, view, 0)
@@ -2242,27 +2962,6 @@ jobs:
                   GLES20.glUniform1f(uHead, 0f)
                   GLES20.glUniform1f(uNight, 0f)
                   GLES20.glUniform1f(uAlpha, 1f)
-
-                  if (d !== skyDay) {
-                      skyDay = d
-                      if (skyBuffer != 0) GLES20.glDeleteBuffers(1, intArrayOf(skyBuffer), 0)
-                      val m = Mesh()
-                      val a = pack(top)
-                      val b = pack(low)
-                      m.v(0f, 0f, 0f, a)
-                      m.v(w, 0f, 0f, a)
-                      m.v(w, line, 0f, b)
-                      m.v(0f, 0f, 0f, a)
-                      m.v(w, line, 0f, b)
-                      m.v(0f, line, 0f, b)
-                      m.v(0f, line, 0f, b)
-                      m.v(w, line, 0f, b)
-                      m.v(w, h, 0f, b)
-                      m.v(0f, line, 0f, b)
-                      m.v(w, h, 0f, b)
-                      m.v(0f, h, 0f, b)
-                      skyBuffer = uploadMesh(m)
-                  }
                   GLES20.glEnableVertexAttribArray(aColor)
                   bind(skyBuffer)
                   GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 12)
@@ -2273,30 +2972,30 @@ jobs:
 
                   val dark = (1f - d.daylight * 2f).coerceIn(0f, 1f)
                   if (dark > 0f) {
-                      for (i in STARS.indices step 2) {
-                          shape(disc, w * STARS[i], h * STARS[i + 1], w * 0.0018f, STAR, dark)
+                      for (i in 0 until STARS.size / 2) {
+                          shape(disc, w * STARS[i * 2], h * STARS[i * 2 + 1], w * 0.0018f, STAR, dark)
                       }
                   }
 
                   val sx = w * (0.34f + 0.32f * d.progress)
-                  val sy = line - sin(PI * d.progress).toFloat() * (line - h * 0.19f)
+                  val sy = moonHeight(d)
                   val r = w * 0.026f
                   if (d.night) {
                       shape(disc, sx, sy, r, MOON, d.fade)
-                      val behind = mix(top, low, (sy / line).coerceIn(0f, 1f))
-                      shape(disc, sx + r * 0.42f, sy - r * 0.25f, r * 0.86f, behind, 1f)
+                      shape(disc, sx + r * 0.42f, sy - r * 0.25f, r * 0.86f, behindMoon, 1f)
                   } else {
                       shape(disc, sx, sy, r * 1.5f, SUN, 0.3f * d.fade)
                       shape(disc, sx, sy, r, SUN, d.fade)
                   }
 
                   if (d.daylight > 0f) {
-                      val color = mix(CLOUD_DUSK, CLOUD_DAY, (d.daylight * 2f - 1f).coerceIn(0f, 1f))
                       val strength = 0.75f * min(1f, d.daylight * 1.4f)
                       for (c in CLOUDS) {
                           val f = (c[0] + drift * c[3]) % 1f
                           val ends = (min(f, 1f - f) / 0.18f).coerceIn(0f, 1f)
-                          shape(cloud, w * (0.29f + 0.43f * f), h * c[1], w * c[2], color, strength * ends)
+                          shape(
+                              cloud, w * (0.29f + 0.43f * f), h * c[1], w * c[2], cloudColor, strength * ends
+                          )
                       }
                   }
                   GLES20.glDisable(GLES20.GL_BLEND)
@@ -2317,12 +3016,10 @@ jobs:
               // ---- Streets ----
 
               private fun drawWorld(d: DayState) {
-                  val light = blend(LIGHT, d.daylight)
-                  val fog = blend(HORIZON, d.daylight)
                   GLES20.glUniformMatrix4fv(uProj, 1, false, projection, 0)
                   GLES20.glUniform3f(uLight, light[0], light[1], light[2])
                   GLES20.glUniform3f(uFog, fog[0], fog[1], fog[2])
-                  GLES20.glUniform1f(uHead, if (d.night) 0.45f else 0f)
+                  GLES20.glUniform1f(uHead, if (d.lamps && d.daylight < 0.6f) 0.45f else 0f)
                   GLES20.glUniform1f(uNight, (1f - d.daylight * 2f).coerceIn(0f, 1f))
 
                   Matrix.setIdentityM(view, 0)
@@ -2341,18 +3038,40 @@ jobs:
                       return
                   }
 
+                  val r = Math.toRadians(heading.toDouble())
+                  val fx = sin(r).toFloat()
+                  val fz = -cos(r).toFloat()
                   Matrix.rotateM(view, 0, heading, 0f, 1f, 0f)
                   for (layer in MapTile.GREEN..MapTile.DASH) {
-                      for (item in loaded.values) drawLayer(item, layer)
+                      for (item in loaded.values) drawLayer(item, layer, fx, fz)
                   }
                   GLES20.glEnable(GLES20.GL_DEPTH_TEST)
-                  for (item in loaded.values) drawLayer(item, MapTile.SOLID)
-                  drawPeople()
-                  drawTraffic()
+                  for (item in loaded.values) drawLayer(item, MapTile.SOLID, fx, fz)
+                  for (block in blocks.values) drawBlock(block, fx, fz)
+                  if (life > 0) {
+                      bind(models)
+                      drawPeople(fx, fz)
+                      drawTraffic(fx, fz)
+                  }
                   GLES20.glDisable(GLES20.GL_DEPTH_TEST)
               }
 
-              private fun drawLayer(item: Loaded, layer: Int) {
+              private fun drawBlock(b: Block, fx: Float, fz: Float) {
+                  if (b.corners == 0) return
+                  val size = (metres / 8.0).toFloat()
+                  val dx = (((b.x + 0.5) / 8.0 - posX) * metres).toFloat()
+                  val dz = (((b.y + 0.5) / 8.0 - posY) * metres).toFloat()
+                  if (hypot(dx, dz) > VIEW_METRES + size * 0.7f) return
+                  if (dx * fx + dz * fz < -size * 0.75f) return
+                  val offX = ((b.tx - posX) * metres).toFloat()
+                  val offZ = ((b.ty - posY) * metres).toFloat()
+                  Matrix.translateM(moved, 0, view, 0, offX, 0f, offZ)
+                  GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
+                  bind(b.buffer)
+                  GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, b.corners)
+              }
+
+              private fun drawLayer(item: Loaded, layer: Int, fx: Float, fz: Float) {
                   val tile = item.tile
                   val offX = ((tile.x - posX) * metres).toFloat()
                   val offZ = ((tile.y - posY) * metres).toFloat()
@@ -2366,9 +3085,6 @@ jobs:
                       return
                   }
                   val size = (tile.metres / MapTile.CELLS).toFloat()
-                  val r = Math.toRadians(heading.toDouble())
-                  val fx = sin(r).toFloat()
-                  val fz = -cos(r).toFloat()
                   for (cell in 0 until MapTile.CELLS * MapTile.CELLS) {
                       val n = tile.count[layer][cell]
                       if (n == 0) continue
@@ -2389,7 +3105,7 @@ jobs:
                       hourAt = now
                       hour = Clock.calendar().get(Calendar.HOUR_OF_DAY)
                   }
-                  return when (hour) {
+                  val busy = when (hour) {
                       in 0..4 -> 0.2f
                       in 5..6 -> 0.45f
                       in 7..9 -> 0.95f
@@ -2397,6 +3113,7 @@ jobs:
                       in 17..21 -> 1f
                       else -> 0.5f
                   }
+                  return if (life == 1) busy * 0.65f else busy
               }
 
               /** The same seed always gives the same number from 0 to 1. */
@@ -2405,103 +3122,115 @@ jobs:
                   return v - floor(v)
               }
 
-              private fun hidden(type: Int, seed: Float): Boolean {
-                  if (type !in Props.MAN..Props.ELDER) return false
-                  if (chance(seed) > crowd()) return true
-                  return type == Props.CHILD && hour !in 7..18
-              }
-
               private fun drawModel(type: Int, dx: Float, dz: Float, way: Float, size: Float) {
                   Matrix.translateM(moved, 0, view, 0, dx, 0f, dz)
                   Matrix.rotateM(moved, 0, 180f - way, 0f, 1f, 0f)
-                  Matrix.scaleM(moved, 0, size, size, size)
+                  if (size < 1f) Matrix.scaleM(moved, 0, size, size, size)
                   GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
                   GLES20.glDrawArrays(GLES20.GL_TRIANGLES, Props.starts[type], Props.counts[type])
               }
 
-              /** People stroll slowly up and down the footpath. */
-              private fun drawPeople() {
-                  bind(models)
-                  val r = Math.toRadians(heading.toDouble())
-                  val fx = sin(r).toFloat()
-                  val fz = -cos(r).toFloat()
-                  val time = (SystemClock.elapsedRealtime() % 600_000L) / 1000f
-                  var left = 80
+              /** Most people stand still. Some walk a little, stop, and walk back. */
+              private fun drawPeople(fx: Float, fz: Float) {
+                  val time = SystemClock.elapsedRealtime() / 1000.0
+                  val busy = crowd()
+                  val reach = 80f
+                  var left = if (life == 1) 26 else 50
                   for (item in loaded.values) {
                       val offX = ((item.tile.x - posX) * metres).toFloat()
                       val offZ = ((item.tile.y - posY) * metres).toFloat()
                       for (p in item.tile.props) {
                           var dx = offX + p[0]
                           var dz = offZ + p[1]
-                          if (abs(dx) > 90f || abs(dz) > 90f || dx * fx + dz * fz < -7f) continue
+                          if (abs(dx) > reach || abs(dz) > reach || dx * fx + dz * fz < -4f) continue
                           val type = p[3].toInt()
-                          if (hidden(type, p[0])) continue
+                          if (type != Props.LIGHT && chance(p[0]) > busy) continue
+                          if (type == Props.CHILD && hour !in 7..18) continue
                           if (left-- <= 0) return
                           var way = p[2]
-                          if (type in Props.MAN..Props.ELDER) {
-                              val phase = time * 0.5f + p[0]
+                          if (p[4] > 0f) {
+                              val u = ((time * 0.025 + chance(p[1])) % 1.0).toFloat()
+                              val along = when {
+                                  u < 0.4f -> u / 0.4f
+                                  u < 0.5f -> 1f
+                                  u < 0.9f -> 1f - (u - 0.5f) / 0.4f
+                                  else -> 0f
+                              }
                               val a = Math.toRadians(way.toDouble())
-                              val step = sin(phase) * 1.2f
+                              val step = (along - 0.5f) * 10f
                               dx += sin(a).toFloat() * step
                               dz -= cos(a).toFloat() * step
-                              if (cos(phase) < 0f) way += 180f
+                              if (u >= 0.5f) way += 180f
                           }
                           drawModel(type, dx, dz, way, 1f)
                       }
                   }
               }
 
+              /** Distance covered by traffic that moves, then waits, then moves again. */
+              private fun travel(time: Double, pace: Float, lane: Int): Double {
+                  val cycle = 32.0
+                  val go = 0.6
+                  val t = time / cycle + lane * 0.237
+                  val whole = floor(t)
+                  val u = (t - whole) / go
+                  val part = if (u >= 1.0) 1.0 else u * u * (3.0 - 2.0 * u)
+                  return (whole + part) * pace * cycle * go
+              }
+
               /** Vehicles drive along the mapped roads. They are not real traffic. */
-              private fun drawTraffic() {
-                  bind(models)
-                  val r = Math.toRadians(heading.toDouble())
-                  val fx = sin(r).toFloat()
-                  val fz = -cos(r).toFloat()
+              private fun drawTraffic(fx: Float, fz: Float) {
                   val time = SystemClock.elapsedRealtime() / 1000.0
                   val busy = crowd()
-                  val spot = FloatArray(4)
-                  val reach = 110f
-                  var left = 40
+                  val reach = 105f
+                  var left = if (life == 1) 14 else 28
 
                   for (item in loaded.values) {
                       val offX = ((item.tile.x - posX) * metres).toFloat()
                       val offZ = ((item.tile.y - posY) * metres).toFloat()
-                      for ((index, lane) in item.tile.lanes.withIndex()) {
+                      val lanes = item.tile.lanes
+                      for (index in lanes.indices) {
+                          val lane = lanes[index]
                           if (offX + lane.maxX < -reach || offX + lane.minX > reach) continue
                           if (offZ + lane.maxZ < -reach || offZ + lane.minZ > reach) continue
 
-                          val mainRoad = lane.width >= 7.5f
-                          val pace = if (lane.width >= 8.5f) 9.5f else if (mainRoad) 7.5f else 4.5f
-                          val spacing = if (mainRoad) 42f else 90f
+                          val wide = lane.width >= 8f
+                          val pace = when {
+                              lane.fast -> 12f
+                              wide -> 7f
+                              lane.width >= 5.2f -> 5f
+                              else -> 3.2f
+                          }
+                          val spacing = if (wide) 40f else 85f
                           val total = (lane.length / spacing).toInt().coerceAtLeast(1)
-                          val choices = if (mainRoad) Props.MAIN_ROAD else Props.STREET
+                          val choices = when {
+                              wide -> Props.MAIN_ROAD
+                              lane.width >= 5.2f -> Props.STREET
+                              else -> Props.ALLEY
+                          }
 
-                          for (way in intArrayOf(1, -1)) {
-                              if (lane.oneWay && way < 0) continue
+                          for (direction in 0..1) {
+                              if (lane.oneWay && direction == 1) continue
+                              val way = if (direction == 0) 1f else -1f
+                              val covered =
+                                  if (lane.fast) time * pace else travel(time, pace, index * 2 + direction)
                               for (k in 0 until total) {
                                   val seed = index * 31f + k * 7f + way
                                   if (chance(seed) > busy) continue
 
                                   val first = (k + 0.4f * chance(seed + 3f)) * lane.length / total
-                                  var s = ((first + time * pace) % lane.length).toFloat()
-                                  if (way < 0) s = lane.length - s
+                                  var s = ((first + covered) % lane.length).toFloat()
+                                  if (direction == 1) s = lane.length - s
                                   lane.at(s, spot)
 
-                                  // Keep left, and share wide roads between two lanes.
-                                  val outer = k % 2 == 0
-                                  val side = when {
-                                      lane.oneWay -> if (outer) lane.width * 0.32f else lane.width * -0.32f
-                                      lane.width >= 8.5f ->
-                                          if (outer) lane.width * 0.36f else lane.width * 0.125f
-                                      else -> lane.width / 4f
-                                  }
+                                  val side = lane.offset(k % lane.lanes)
                                   val ux = spot[2] * way
                                   val uz = spot[3] * way
                                   val dx = offX + spot[0] + uz * side
                                   val dz = offZ + spot[1] - ux * side
                                   if (abs(dx) > reach || abs(dz) > reach) continue
                                   val ahead = dx * fx + dz * fz
-                                  if (ahead < -9f) continue
+                                  if (ahead < -4f) continue
 
                                   val type = choices[(chance(seed + 11f) * choices.size).toInt() % choices.size]
 
@@ -2526,9 +3255,346 @@ jobs:
           }
           EOF
 
-      - name: App code 4 - screen and buttons
+      - name: App code 4 - screen, app list and buttons
         run: |
           cd app/src/main/java/com/example/drivehome
+
+          cat > Headlights.kt <<'EOF'
+          package com.example.drivehome
+
+          import android.content.Context
+          import android.content.res.Configuration
+          import android.net.Uri
+          import android.provider.Settings
+          import kotlin.math.abs
+
+          /**
+           * Panels report the headlight wire in different places. The test compares everything
+           * an app may read with the lights off and on, and remembers what changed.
+           */
+          class Headlights(private val context: Context) {
+              private val prefs = context.getSharedPreferences("headlights", Context.MODE_PRIVATE)
+              private val hints = listOf("car_mode", "headlight", "lamp", "ill", "light", "night", "day")
+
+              val signal: String? get() = prefs.getString("key", null)
+
+              /** True or false if known, null if this panel has not been set up. */
+              fun read(): Boolean? {
+                  val key = signal ?: return null
+                  val now = current(key) ?: return null
+                  val off = prefs.getString("off", "") ?: ""
+                  val on = prefs.getString("on", "") ?: ""
+                  if (now == on) return true
+                  if (now == off) return false
+                  val a = now.toFloatOrNull() ?: return null
+                  val b = off.toFloatOrNull() ?: return null
+                  val c = on.toFloatOrNull() ?: return null
+                  return abs(a - c) < abs(a - b)
+              }
+
+              /** Everything this panel lets apps read. Slow, so not for the main thread. */
+              fun snapshot(): Map<String, String> {
+                  val all = HashMap<String, String>()
+                  table("system", Settings.System.CONTENT_URI, all)
+                  table("global", Settings.Global.CONTENT_URI, all)
+                  table("secure", Settings.Secure.CONTENT_URI, all)
+                  all["ui:night"] = nightMode()
+                  try {
+                      val process = Runtime.getRuntime().exec("getprop")
+                      process.inputStream.bufferedReader().useLines { lines ->
+                          for (line in lines) {
+                              val cut = line.indexOf("]: [")
+                              if (cut > 1 && line.endsWith("]")) {
+                                  all["prop:" + line.substring(1, cut)] =
+                                      line.substring(cut + 4, line.length - 1)
+                              }
+                          }
+                      }
+                  } catch (e: Exception) {
+                      // Some panels do not allow this.
+                  }
+                  return all
+              }
+
+              /** Finds a value that was steady when off, steady when on, and different between them. */
+              fun learn(
+                  off: Pair<Map<String, String>, Map<String, String>>,
+                  on: Pair<Map<String, String>, Map<String, String>>,
+                  again: Pair<Map<String, String>, Map<String, String>>
+              ): String? {
+                  val found = ArrayList<String>()
+                  for ((key, lit) in on.first) {
+                      val dark = off.first[key] ?: continue
+                      if (dark == lit) continue
+                      if (off.second[key] != dark || on.second[key] != lit) continue
+                      if (again.first[key] != dark || again.second[key] != dark) continue
+                      found.add(key)
+                  }
+                  val best = found.minByOrNull { key ->
+                      val name = key.lowercase()
+                      val rank = hints.indexOfFirst { name.contains(it) }
+                      if (rank < 0) 50 else rank
+                  } ?: return null
+                  prefs.edit()
+                      .putString("key", best)
+                      .putString("off", off.first[best])
+                      .putString("on", on.first[best])
+                      .apply()
+                  return best
+              }
+
+              fun forget() = prefs.edit().clear().apply()
+
+              private fun nightMode(): String {
+                  val mode = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                  return "$mode"
+              }
+
+              private fun table(name: String, address: Uri, all: MutableMap<String, String>) {
+                  try {
+                      context.contentResolver.query(address, arrayOf("name", "value"), null, null, null)
+                          ?.use { c ->
+                              while (c.moveToNext()) {
+                                  val key = c.getString(0) ?: continue
+                                  all["$name:$key"] = c.getString(1) ?: ""
+                              }
+                          }
+                  } catch (e: Exception) {
+                      // This table is not readable here.
+                  }
+              }
+
+              private fun current(key: String): String? {
+                  val name = key.substringAfter(':')
+                  val resolver = context.contentResolver
+                  return try {
+                      when (key.substringBefore(':')) {
+                          "ui" -> nightMode()
+                          "system" -> Settings.System.getString(resolver, name)
+                          "global" -> Settings.Global.getString(resolver, name)
+                          "secure" -> Settings.Secure.getString(resolver, name)
+                          else -> Class.forName("android.os.SystemProperties")
+                              .getMethod("get", String::class.java).invoke(null, name) as? String
+                      }
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+          }
+          EOF
+
+          cat > AppDrawer.kt <<'EOF'
+          package com.example.drivehome
+
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.text.TextWatcher
+          import android.util.LruCache
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+          import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.BaseAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.GridView
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import java.util.concurrent.Executors
+
+          class AppItem(val name: String, val component: ComponentName) {
+              val key: String = component.flattenToShortString()
+          }
+
+          /** The full list of apps, with search. */
+          class AppDrawer(context: Context) : LinearLayout(context) {
+              var onOpen: (AppItem) -> Unit = {}
+              var onHold: (AppItem) -> Unit = {}
+              var onMenu: () -> Unit = {}
+              var onClose: () -> Unit = {}
+
+              var hiddenApps: Set<String> = emptySet()
+                  set(value) {
+                      field = value
+                      filter()
+                  }
+
+              var apps: List<AppItem> = emptyList()
+                  private set
+              private var matching: List<AppItem> = emptyList()
+
+              private val main = Handler(Looper.getMainLooper())
+              private val worker = Executors.newSingleThreadExecutor()
+              private val density = resources.displayMetrics.density
+              private val iconSize = (52 * density).toInt()
+              private val search = EditText(context)
+              private val grid = GridView(context)
+              private val icons = object : LruCache<String, Bitmap>(3 * 1024 * 1024) {
+                  override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+              }
+
+              private val cards = object : BaseAdapter() {
+                  override fun getCount() = matching.size
+                  override fun getItem(position: Int): Any = matching[position]
+                  override fun getItemId(position: Int) = position.toLong()
+
+                  override fun getView(position: Int, old: View?, parent: ViewGroup?): View {
+                      val card = old as? LinearLayout ?: makeCard()
+                      val item = matching[position]
+                      (card.getChildAt(1) as TextView).text = item.name
+                      showIcon(item, card.getChildAt(0) as ImageView)
+                      return card
+                  }
+              }
+
+              init {
+                  orientation = VERTICAL
+                  setBackgroundColor(Color.rgb(17, 20, 25))
+                  isClickable = true
+                  val pad = dp(12)
+                  setPadding(pad, pad, pad, 0)
+
+                  val top = LinearLayout(context)
+                  top.gravity = Gravity.CENTER_VERTICAL
+                  search.hint = "Search apps"
+                  search.setSingleLine()
+                  search.inputType = InputType.TYPE_CLASS_TEXT
+                  search.setTextColor(Color.WHITE)
+                  search.setHintTextColor(Color.rgb(150, 160, 170))
+                  search.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                      override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = filter()
+                      override fun afterTextChanged(s: Editable?) {}
+                  })
+                  top.addView(search, LayoutParams(0, WRAP_CONTENT, 1f))
+                  top.addView(textButton("Settings") { onMenu() }, LayoutParams(WRAP_CONTENT, dp(52)))
+                  top.addView(textButton("Close") { onClose() }, LayoutParams(WRAP_CONTENT, dp(52)))
+                  addView(top, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                  grid.numColumns = 6
+                  grid.verticalSpacing = dp(8)
+                  grid.setPadding(0, dp(10), 0, dp(20))
+                  grid.clipToPadding = false
+                  grid.adapter = cards
+                  grid.setOnItemClickListener { _, _, i, _ -> onOpen(matching[i]) }
+                  grid.setOnItemLongClickListener { _, _, i, _ ->
+                      onHold(matching[i])
+                      true
+                  }
+                  addView(grid, LayoutParams(MATCH_PARENT, 0, 1f))
+              }
+
+              private fun dp(v: Int) = (v * density).toInt()
+
+              private fun textButton(name: String, action: () -> Unit): Button {
+                  val button = Button(context)
+                  button.text = name
+                  button.setOnClickListener { action() }
+                  return button
+              }
+
+              private fun makeCard(): LinearLayout {
+                  val card = LinearLayout(context)
+                  card.orientation = VERTICAL
+                  card.gravity = Gravity.CENTER_HORIZONTAL
+                  card.setPadding(dp(4), dp(8), dp(4), dp(8))
+                  card.addView(ImageView(context), LayoutParams(iconSize, iconSize))
+                  val name = TextView(context)
+                  name.textSize = 14f
+                  name.gravity = Gravity.CENTER
+                  name.maxLines = 1
+                  name.ellipsize = TextUtils.TruncateAt.END
+                  name.setTextColor(Color.rgb(230, 234, 238))
+                  name.setPadding(0, dp(6), 0, 0)
+                  card.addView(name, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                  return card
+              }
+
+              /** Reads the installed apps in the background. */
+              fun load() {
+                  worker.execute {
+                      try {
+                          val pm = context.packageManager
+                          val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                          val found = pm.queryIntentActivities(query, 0)
+                              .filter { it.activityInfo.name != MainActivity::class.java.name }
+                              .map {
+                                  AppItem(
+                                      it.loadLabel(pm).toString(),
+                                      ComponentName(it.activityInfo.packageName, it.activityInfo.name)
+                                  )
+                              }
+                              .sortedBy { it.name.lowercase() }
+                          main.post {
+                              apps = found
+                              filter()
+                          }
+                      } catch (e: Exception) {
+                          // Tried again the next time an app is added or removed.
+                      }
+                  }
+              }
+
+              private fun filter() {
+                  val words = search.text.toString().trim().lowercase()
+                  matching = apps.filter {
+                      it.key !in hiddenApps && (words.isEmpty() || it.name.lowercase().contains(words))
+                  }
+                  cards.notifyDataSetChanged()
+              }
+
+              fun drawIcon(component: ComponentName, size: Int): Bitmap? = try {
+                  val picture = context.packageManager.getActivityIcon(component)
+                  val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                  picture.setBounds(0, 0, size, size)
+                  picture.draw(Canvas(bitmap))
+                  bitmap
+              } catch (e: Exception) {
+                  null
+              }
+
+              private fun showIcon(item: AppItem, view: ImageView) {
+                  view.tag = item.key
+                  val ready = icons.get(item.key)
+                  if (ready != null) {
+                      view.setImageBitmap(ready)
+                      return
+                  }
+                  view.setImageDrawable(null)
+                  worker.execute {
+                      val bitmap = drawIcon(item.component, iconSize)
+                      if (bitmap != null) {
+                          main.post {
+                              icons.put(item.key, bitmap)
+                              if (view.tag == item.key) view.setImageBitmap(bitmap)
+                          }
+                      }
+                  }
+              }
+
+              fun reset() {
+                  if (search.text.isNotEmpty()) search.setText("")
+                  search.clearFocus()
+                  val keyboard = context.getSystemService(InputMethodManager::class.java)
+                  keyboard?.hideSoftInputFromWindow(windowToken, 0)
+                  grid.setSelection(0)
+              }
+
+              fun freeMemory() = icons.evictAll()
+          }
+          EOF
 
           cat > DriveView.kt <<'EOF'
           package com.example.drivehome
@@ -2553,11 +3619,10 @@ jobs:
           import kotlin.math.min
           import kotlin.math.roundToInt
 
-          /** Speed, silver car, clock, prayer time and place name. */
+          /** Speed, silver car, clock, prayer time, place name and headlights. */
           class DriveView(context: Context) : View(context) {
 
               private companion object {
-                  const val MOVING_KMH = 3f           // below this is treated as GPS noise
                   const val PARK_DELAY_MS = 30_000L   // time stopped before showing P
                   const val GPS_TIMEOUT_MS = 4_000L
                   const val MAX_KMH = 180f
@@ -2565,6 +3630,8 @@ jobs:
 
               var onFrame: () -> Unit = {}
               var onDay: (DayState) -> Unit = {}
+              /** Set to false when nothing in the scene moves by itself. */
+              var lively = true
               val isMoving: Boolean get() = target > 0f
 
               private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -2595,11 +3662,13 @@ jobs:
               private var stoppedAt = 0L
               private var lastFrame = 0L
               private var fast = false
+              private var paused = false
 
               private var lat = 0.0
               private var lng = 0.0
               private var hasPlace = false
               private var day = DayState()
+              private var headlights: Boolean? = null
               private var prayerText = ""
               private var prayerLeft = ""
               private var prayerSoon = false
@@ -2615,13 +3684,13 @@ jobs:
                       val now = SystemClock.elapsedRealtime()
                       val dt = if (lastFrame == 0L) 0f else min(0.1f, (now - lastFrame) / 1000f)
                       lastFrame = now
-                      val before = shown
+                      val before = shown.roundToInt()
                       shown += (target - shown) * min(1f, dt * 2.5f)
                       if (abs(target - shown) < 0.3f) shown = target
-                      if (shown != before) invalidate()
+                      if (shown.roundToInt() != before) invalidate()
                       onFrame()
                       fast = shown > 0f || target > 0f
-                      postDelayed(this, if (fast) 40L else 80L)
+                      postDelayed(this, if (fast) 40L else if (lively) 100L else 1000L)
                   }
               }
 
@@ -2655,7 +3724,7 @@ jobs:
                   removeCallbacks(tick)
                   removeCallbacks(loop)
                   post(tick)
-                  post(loop)
+                  if (!paused) post(loop)
               }
 
               fun stop() {
@@ -2668,6 +3737,14 @@ jobs:
                   lastFrame = 0L
                   hasGps = false
                   fast = false
+              }
+
+              /** Stops drawing the scene while the app list covers it. */
+              fun pauseScene(pause: Boolean) {
+                  paused = pause
+                  removeCallbacks(loop)
+                  lastFrame = 0L
+                  if (!pause) post(loop)
               }
 
               fun setPlace(latitude: Double, longitude: Double) {
@@ -2685,14 +3762,22 @@ jobs:
                   invalidate()
               }
 
+              /** True, false, or null when the panel has not been set up. */
+              fun setHeadlights(state: Boolean?) {
+                  if (state == headlights) return
+                  headlights = state
+                  updateDay()
+                  invalidate()
+              }
+
               fun onSpeed(kmh: Float) {
                   val now = SystemClock.elapsedRealtime()
                   lastFix = now
                   if (!hasGps) invalidate()
                   hasGps = true
-                  target = if (kmh < MOVING_KMH) 0f else kmh
+                  target = kmh
                   if (updateGear(now)) invalidate()
-                  if (target > 0f && !fast) {
+                  if (target > 0f && !fast && !paused) {
                       fast = true
                       removeCallbacks(loop)
                       post(loop)
@@ -2749,7 +3834,8 @@ jobs:
                       night,
                       (min(sinceRise, untilSet) + 1f) / 2f,
                       progress,
-                      (min(progress, 1f - progress) * span / 20f).coerceIn(0f, 1f)
+                      (min(progress, 1f - progress) * span / 20f).coerceIn(0f, 1f),
+                      headlights ?: night
                   )
                   onDay(day)
               }
@@ -2766,21 +3852,22 @@ jobs:
 
               override fun onDraw(canvas: Canvas) {
                   chooseColors(day.daylight > 0.5f)
-                  val car = if (day.night) carNight else carDay
+                  val car = if (day.lamps) carNight else carDay
                   if (car != null) {
                       canvas.drawBitmap(car, w / 2f - carW * 0.7f, ground - carW * 0.95f, smooth)
                   }
                   drawSpeed(canvas)
                   drawPlace(canvas)
                   drawInfo(canvas)
+                  drawWarning(canvas)
                   val small = max(8f, w * .009f)
                   write(
                       canvas, "Traffic shown is decorative, not real vehicles",
-                      w * .015f, h * .985f, small, soft, false, Paint.Align.LEFT
+                      w * .015f, h * .988f, small, soft, false, Paint.Align.LEFT
                   )
                   write(
-                      canvas, "OpenFreeMap © OpenMapTiles Data from OpenStreetMap",
-                      w * .985f, h * .985f, small, soft, false, Paint.Align.RIGHT
+                      canvas, "OpenMapTiles, OpenStreetMap contributors, Overture Maps",
+                      w * .985f, h * .988f, small, soft, false, Paint.Align.RIGHT
                   )
               }
 
@@ -2807,6 +3894,14 @@ jobs:
                   write(c, "P", x, h * .10f, w * .026f, if (gear == 'P') ink else faint, true, left)
                   write(c, "D", x + w * .04f, h * .10f, w * .026f, if (gear == 'D') ink else faint, true, left)
 
+                  val lights = headlights
+                  if (lights != null) {
+                      write(
+                          c, if (lights) "Lights on" else "Lights off", w * .245f, h * .097f, w * .018f,
+                          if (lights) 0xFF1E9E7C.toInt() else soft, true, Paint.Align.RIGHT
+                      )
+                  }
+
                   val speed = if (hasGps) "${shown.roundToInt()}" else "--"
                   write(c, speed, x - w * .004f, h * .285f, w * .105f, ink, true, left)
                   write(c, if (hasGps) "km/h" else "No GPS", x, h * .34f, w * .018f, soft, false, left)
@@ -2829,8 +3924,19 @@ jobs:
               private fun drawPlace(c: Canvas) {
                   val middle = Paint.Align.CENTER
                   val room = w * .38f
-                  write(c, fit(placeMain, w * .024f, room), w / 2f, h * .075f, w * .024f, ink, true, middle)
-                  write(c, fit(placeDetail, w * .018f, room), w / 2f, h * .12f, w * .018f, soft, false, middle)
+                  write(c, fit(placeMain, w * .024f, room), w * .5f, h * .075f, w * .024f, ink, true, middle)
+                  write(c, fit(placeDetail, w * .018f, room), w * .5f, h * .12f, w * .018f, soft, false, middle)
+              }
+
+              private fun drawWarning(c: Canvas) {
+                  if (headlights != false || !day.night) return
+                  fill.color = 0xFFC62F28.toInt()
+                  box.set(w * .31f, h * .15f, w * .69f, h * .23f)
+                  c.drawRoundRect(box, w * .014f, w * .014f, fill)
+                  write(
+                      c, "Your headlights are off", w * .5f, h * .205f, w * .023f,
+                      0xFFFFFFFF.toInt(), true, Paint.Align.CENTER
+                  )
               }
 
               private fun drawInfo(c: Canvas) {
@@ -2881,7 +3987,7 @@ jobs:
                   c.translate(s * 0.7f, s * 0.95f)
                   c.scale(s, s)
 
-                  val dim = if (night) 0.62f else 1f
+                  val dim = if (night) 0.72f else 1f
                   val p = Paint(Paint.ANTI_ALIAS_FLAG)
 
                   fun silver(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or
@@ -3009,6 +4115,8 @@ jobs:
           import android.content.IntentFilter
           import android.content.pm.PackageManager
           import android.graphics.Color
+          import android.graphics.drawable.BitmapDrawable
+          import android.graphics.drawable.Drawable
           import android.graphics.drawable.GradientDrawable
           import android.location.Location
           import android.location.LocationListener
@@ -3016,28 +4124,72 @@ jobs:
           import android.media.AudioManager
           import android.net.Uri
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
           import android.provider.Settings
           import android.util.TypedValue
           import android.view.Gravity
           import android.view.KeyEvent
           import android.view.View
           import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+          import android.view.WindowManager
           import android.widget.FrameLayout
           import android.widget.ImageButton
           import android.widget.LinearLayout
+          import android.widget.SeekBar
           import android.widget.TextView
           import android.widget.Toast
+          import kotlin.concurrent.thread
           import kotlin.math.abs
+
+          /** Ignores the small false speeds that GPS reports while parked. */
+          class SpeedFilter {
+              private var moving = false
+              private var votes = 0
+
+              fun clean(metresPerSecond: Float): Float {
+                  if (moving) {
+                      votes = if (metresPerSecond < 0.7f) votes + 1 else 0
+                      if (votes >= 2) {
+                          moving = false
+                          votes = 0
+                      }
+                  } else {
+                      votes = if (metresPerSecond > 1.6f) votes + 1 else 0
+                      if (votes >= 3 || metresPerSecond > 4.5f) {
+                          moving = true
+                          votes = 0
+                      }
+                  }
+                  return if (moving) metresPerSecond else 0f
+              }
+          }
 
           class MainActivity : Activity(), LocationListener {
 
-              private lateinit var world: WorldView
+              private class Slot(val name: String, val icon: Int)
+
+              private val slots = listOf(
+                  Slot("Music", R.drawable.ic_music),
+                  Slot("Bluetooth", R.drawable.ic_bluetooth),
+                  Slot("Video", R.drawable.ic_video),
+                  Slot("YouTube", R.drawable.ic_tv)
+              )
+
+              private var world: WorldView? = null
               private lateinit var drive: DriveView
+              private lateinit var drawer: AppDrawer
+              private lateinit var dock: LinearLayout
+              private lateinit var media: LinearLayout
               private lateinit var location: LocationManager
-              private val prefs by lazy { getSharedPreferences("slots", MODE_PRIVATE) }
+              private lateinit var lights: Headlights
+              private val prefs by lazy { getSharedPreferences("home", MODE_PRIVATE) }
+              private val main = Handler(Looper.getMainLooper())
+              private val filter = SpeedFilter()
               private val dockButtons = ArrayList<TextView>()
               private val mediaButtons = ArrayList<ImageButton>()
-              private var dock: LinearLayout? = null
+              private var dialog: AlertDialog? = null
+              private var bright = true
               private var savedLat = 999.0
               private var savedLng = 999.0
 
@@ -3047,45 +4199,79 @@ jobs:
                   }
               }
 
+              private val packages = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      drawer.load()
+                  }
+              }
+
+              private val watchLights = object : Runnable {
+                  override fun run() {
+                      drive.setHeadlights(lights.read())
+                      main.postDelayed(this, 2000L)
+                  }
+              }
+
+              // ---- Start and stop ----
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  CrashLog.install(this)
                   location = getSystemService(LocationManager::class.java)
-                  world = WorldView(this)
+                  lights = Headlights(this)
+                  window.statusBarColor = Color.rgb(17, 20, 25)
+                  applyTopBar()
+
+                  // If the app keeps crashing at startup, come back without the 3D view.
+                  val starts = prefs.getInt("starts", 0) + 1
+                  prefs.edit().putInt("starts", starts).commit()
+                  main.postDelayed({ prefs.edit().putInt("starts", 0).apply() }, 15_000L)
+                  val safe = starts >= 4
+
                   drive = DriveView(this)
-                  drive.onFrame = { world.requestRender() }
+                  drawer = AppDrawer(this)
+                  if (!safe) {
+                      val scene = WorldView(this)
+                      scene.life = prefs.getInt("life", 1)
+                      scene.onPlace = { name, detail -> drive.setPlaceName(name, detail) }
+                      world = scene
+                  }
+                  drive.lively = !safe && prefs.getInt("life", 1) > 0
+                  drive.onFrame = { world?.requestRender() }
                   drive.onDay = {
-                      world.day = it
+                      world?.day = it
                       restyle(it.daylight > 0.5f)
                   }
-                  world.onPlace = { name, detail -> drive.setPlaceName(name, detail) }
-                  drive.setOnClickListener { showTraffic() }
                   drive.setOnLongClickListener {
                       showMenu()
                       true
                   }
 
-                  val screen = resources.displayMetrics
-                  val wide = screen.widthPixels
-                  val tall = screen.heightPixels
-                  val scene = FrameLayout(this)
-                  scene.addView(world, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-                  scene.addView(drive, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                  drawer.visibility = View.GONE
+                  drawer.hiddenApps = prefs.getStringSet("hidden", emptySet())!!.toSet()
+                  drawer.onOpen = { item ->
+                      closeDrawer()
+                      open(item.component)
+                  }
+                  drawer.onHold = { item -> showAppMenu(item) }
+                  drawer.onMenu = { showMenu() }
+                  drawer.onClose = { closeDrawer() }
+                  drawer.load()
 
-                  val media = FrameLayout.LayoutParams(
-                      (wide * 0.235f).toInt(), (tall * 0.14f).toInt(), Gravity.TOP or Gravity.END
-                  )
-                  media.topMargin = (tall * 0.43f).toInt()
-                  media.rightMargin = (wide * 0.02f).toInt()
-                  scene.addView(mediaRow(), media)
+                  dock = makeDock()
+                  media = makeMediaRow()
 
-                  val bottom = FrameLayout.LayoutParams(
-                      (wide * 0.5f).toInt(), (tall * 0.12f).toInt(),
-                      Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                  )
-                  bottom.bottomMargin = (tall * 0.02f).toInt()
-                  scene.addView(makeDock(), bottom)
-                  setContentView(scene)
-                  restyle(true)
+                  val root = FrameLayout(this)
+                  root.setBackgroundColor(Color.rgb(60, 68, 78))
+                  world?.let { root.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
+                  root.addView(drive, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                  root.addView(media, FrameLayout.LayoutParams(1, 1))
+                  root.addView(dock, FrameLayout.LayoutParams(1, 1))
+                  root.addView(drawer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                  root.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+                      if (r - l != oldR - oldL || b - t != oldB - oldT) root.post { arrange(r - l, b - t) }
+                  }
+                  setContentView(root)
 
                   if (prefs.contains("lat")) {
                       savedLat = prefs.getFloat("lat", 0f).toDouble()
@@ -3096,7 +4282,12 @@ jobs:
                   val events = IntentFilter(Intent.ACTION_TIME_TICK)
                   events.addAction(Intent.ACTION_SCREEN_ON)
                   registerReceiver(clock, events)
+                  val changes = IntentFilter(Intent.ACTION_PACKAGE_ADDED)
+                  changes.addAction(Intent.ACTION_PACKAGE_REMOVED)
+                  changes.addDataScheme("package")
+                  registerReceiver(packages, changes)
 
+                  if (safe) toast("The 3D view is off because the app kept closing. Turn it on in Settings.")
                   if (!hasGpsPermission()) {
                       requestPermissions(
                           arrayOf(
@@ -3109,23 +4300,509 @@ jobs:
 
               override fun onStart() {
                   super.onStart()
-                  world.onResume()
+                  world?.onResume()
                   drive.start()
                   startGps()
+                  main.post(watchLights)
                   Sound.select(currentPreset())
                   Welcome.check(this)
               }
 
               override fun onStop() {
+                  main.removeCallbacks(watchLights)
                   location.removeUpdates(this)
                   drive.stop()
-                  world.onPause()
+                  world?.onPause()
                   super.onStop()
               }
 
               override fun onDestroy() {
+                  dialog?.dismiss()
                   unregisterReceiver(clock)
+                  unregisterReceiver(packages)
                   super.onDestroy()
+              }
+
+              /** The Home button always returns to the main screen. */
+              override fun onNewIntent(intent: Intent?) {
+                  super.onNewIntent(intent)
+                  dialog?.dismiss()
+                  closeDrawer()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  closeDrawer() // A home screen should not close.
+              }
+
+              override fun onTrimMemory(level: Int) {
+                  super.onTrimMemory(level)
+                  if (level >= TRIM_MEMORY_RUNNING_LOW && drawer.visibility != View.VISIBLE) drawer.freeMemory()
+              }
+
+              // ---- Layout ----
+
+              private fun arrange(w: Int, h: Int) {
+                  if (w <= 0 || h <= 0) return
+                  val m = FrameLayout.LayoutParams(
+                      (w * 0.235f).toInt(), (h * 0.14f).toInt(), Gravity.TOP or Gravity.END
+                  )
+                  m.topMargin = (h * 0.43f).toInt()
+                  m.rightMargin = (w * 0.02f).toInt()
+                  media.layoutParams = m
+
+                  val d = FrameLayout.LayoutParams(
+                      (w * 0.6f).toInt(), (h * 0.125f).toInt(), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                  )
+                  d.bottomMargin = (h * 0.03f).toInt()
+                  dock.layoutParams = d
+
+                  val size = (h * 0.055f).toInt()
+                  for (button in dockButtons) {
+                      button.setTextSize(TypedValue.COMPLEX_UNIT_PX, h * 0.027f)
+                      button.setPadding(0, (h * 0.014f).toInt(), 0, 0)
+                      val picture = button.compoundDrawables[1]
+                      picture?.setBounds(0, 0, size, size)
+                      button.setCompoundDrawables(null, picture, null, null)
+                  }
+              }
+
+              private fun applyTopBar() {
+                  if (prefs.getBoolean("topBar", true)) {
+                      window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                  } else {
+                      window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                  }
+              }
+
+              /** Dark text by day, light text by night. */
+              private fun restyle(day: Boolean) {
+                  bright = day
+                  val ink = if (day) Color.rgb(23, 26, 32) else Color.rgb(242, 244, 246)
+                  val back = GradientDrawable()
+                  back.cornerRadius = resources.displayMetrics.widthPixels * 0.02f
+                  back.setColor(if (day) Color.argb(224, 255, 255, 255) else Color.argb(224, 24, 28, 33))
+                  dock.background = back
+                  for (button in dockButtons) {
+                      button.setTextColor(ink)
+                      // Icons of other apps keep their own colours.
+                      if (button.tag != "app") button.compoundDrawables[1]?.setTint(ink)
+                  }
+                  for (button in mediaButtons) button.setColorFilter(ink)
+              }
+
+              // ---- Dock ----
+
+              private fun makeDock(): LinearLayout {
+                  val row = LinearLayout(this)
+                  row.gravity = Gravity.CENTER
+                  for (i in 0..1) addDockButton(row, i)
+                  val apps = TextView(this)
+                  apps.text = "Apps"
+                  apps.gravity = Gravity.CENTER
+                  apps.setCompoundDrawables(null, picture(R.drawable.ic_apps), null, null)
+                  apps.setOnClickListener { openDrawer() }
+                  apps.setOnLongClickListener {
+                      showMenu()
+                      true
+                  }
+                  dockButtons.add(apps)
+                  row.addView(apps, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                  for (i in 2..3) addDockButton(row, i)
+                  return row
+              }
+
+              private fun addDockButton(row: LinearLayout, slot: Int) {
+                  val button = TextView(this)
+                  button.gravity = Gravity.CENTER
+                  button.maxLines = 1
+                  button.setOnClickListener { tapSlot(slot) }
+                  button.setOnLongClickListener {
+                      showSlotMenu(slot)
+                      true
+                  }
+                  dockButtons.add(button)
+                  dressSlot(button, slot)
+                  row.addView(button, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+              }
+
+              private fun picture(id: Int): Drawable? {
+                  val size = (resources.displayMetrics.heightPixels * 0.055f).toInt()
+                  val picture = getDrawable(id)?.mutate()
+                  picture?.setBounds(0, 0, size, size)
+                  return picture
+              }
+
+              /** Shows the usual icon, or the icon of an app placed there from the app list. */
+              private fun dressSlot(button: TextView, slot: Int) {
+                  val size = (resources.displayMetrics.heightPixels * 0.055f).toInt()
+                  val app = savedApp("slot$slot")
+                  val custom = prefs.getBoolean("custom$slot", false)
+                  val bitmap = if (custom && app != null) drawer.drawIcon(app, size) else null
+                  if (bitmap != null) {
+                      val icon = BitmapDrawable(resources, bitmap)
+                      icon.setBounds(0, 0, size, size)
+                      button.tag = "app"
+                      button.text = prefs.getString("label$slot", slots[slot].name)
+                      button.setCompoundDrawables(null, icon, null, null)
+                  } else {
+                      button.tag = "slot"
+                      button.text = slots[slot].name
+                      button.setCompoundDrawables(null, picture(slots[slot].icon), null, null)
+                  }
+              }
+
+              private fun refreshSlot(slot: Int) {
+                  // The Apps button sits in the middle of the dock.
+                  dressSlot(dockButtons[if (slot < 2) slot else slot + 1], slot)
+                  restyle(bright)
+              }
+
+              private fun setSlot(slot: Int, item: AppItem, custom: Boolean) {
+                  prefs.edit()
+                      .putString("slot$slot", item.component.flattenToString())
+                      .putString("label$slot", item.name)
+                      .putBoolean("custom$slot", custom)
+                      .apply()
+                  refreshSlot(slot)
+              }
+
+              private fun tapSlot(slot: Int) {
+                  val name = slots[slot].name
+                  val app = savedApp("slot$slot")
+                  val custom = prefs.getBoolean("custom$slot", false)
+                  if (!custom && (name == "Video" || name == "YouTube") && drive.isMoving) {
+                      toast("$name opens when the car is stopped.")
+                      return
+                  }
+                  if (app != null) {
+                      open(app)
+                      return
+                  }
+                  when (name) {
+                      "Video" -> startActivity(Intent(this, VideoActivity::class.java))
+                      "YouTube" -> {
+                          val youtube = packageManager.getLaunchIntentForPackage("com.google.android.youtube")
+                          if (youtube != null) startSafely(youtube) else pickForSlot(slot)
+                      }
+                      else -> pickForSlot(slot)
+                  }
+              }
+
+              private fun pickForSlot(slot: Int) {
+                  val apps = drawer.apps
+                  if (apps.isEmpty()) {
+                      toast("Still reading your apps. Try again in a moment.")
+                      return
+                  }
+                  show(
+                      AlertDialog.Builder(this)
+                          .setTitle("Choose the app for ${slots[slot].name}")
+                          .setItems(apps.map { it.name }.toTypedArray()) { _, i -> setSlot(slot, apps[i], false) }
+                  )
+              }
+
+              private fun showSlotMenu(slot: Int) {
+                  menu(
+                      slots[slot].name,
+                      "Choose another app" to { pickForSlot(slot) },
+                      "Reset this button" to {
+                          prefs.edit().remove("slot$slot").remove("label$slot").remove("custom$slot").apply()
+                          refreshSlot(slot)
+                      }
+                  )
+              }
+
+              // ---- App list ----
+
+              private fun openDrawer() {
+                  drawer.visibility = View.VISIBLE
+                  world?.visibility = View.INVISIBLE
+                  drive.pauseScene(true)
+              }
+
+              private fun closeDrawer() {
+                  if (drawer.visibility != View.VISIBLE) return
+                  drawer.reset()
+                  drawer.visibility = View.GONE
+                  world?.visibility = View.VISIBLE
+                  drive.pauseScene(false)
+              }
+
+              private fun showAppMenu(item: AppItem) {
+                  val name = item.component.packageName
+                  menu(
+                      item.name,
+                      "Open" to {
+                          closeDrawer()
+                          open(item.component)
+                      },
+                      "Put in the dock" to {
+                          show(
+                              AlertDialog.Builder(this)
+                                  .setTitle("Replace which button?")
+                                  .setItems(slots.map { it.name }.toTypedArray()) { _, i -> setSlot(i, item, true) }
+                          )
+                      },
+                      "App info" to {
+                          startSafely(
+                              Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", name, null))
+                          )
+                      },
+                      "Uninstall" to {
+                          startSafely(Intent(Intent.ACTION_DELETE, Uri.fromParts("package", name, null)))
+                      },
+                      "Hide from this list" to {
+                          saveHidden(drawer.hiddenApps + item.key)
+                          toast("Hidden. Bring it back with Settings, Show hidden apps.")
+                      }
+                  )
+              }
+
+              private fun saveHidden(keys: Set<String>) {
+                  prefs.edit().putStringSet("hidden", HashSet(keys)).apply()
+                  drawer.hiddenApps = keys
+              }
+
+              private fun savedApp(key: String): ComponentName? {
+                  val saved = prefs.getString(key, null) ?: return null
+                  return ComponentName.unflattenFromString(saved)
+              }
+
+              private fun open(app: ComponentName) {
+                  startSafely(
+                      Intent(Intent.ACTION_MAIN)
+                          .addCategory(Intent.CATEGORY_LAUNCHER)
+                          .setComponent(app)
+                          .addFlags(
+                              Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                          )
+                  )
+              }
+
+              private fun startSafely(intent: Intent) {
+                  try {
+                      startActivity(intent)
+                  } catch (e: Exception) {
+                      toast("That can't be opened on this panel.")
+                  }
+              }
+
+              // ---- Settings ----
+
+              private fun showMenu() {
+                  val fullBar = prefs.getBoolean("topBar", true)
+                  menu(
+                      "Settings",
+                      "WiFi" to { startSafely(Intent(Settings.ACTION_WIFI_SETTINGS)) },
+                      "Bluetooth" to { startSafely(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
+                      "Volume" to { showVolume() },
+                      "Brightness" to { startSafely(Intent(Settings.ACTION_DISPLAY_SETTINGS)) },
+                      "Equalizer" to { showSound() },
+                      "Headlight detection" to { showHeadlights() },
+                      "Street life (people and traffic)" to { showLife() },
+                      "Live traffic map" to { showTraffic() },
+                      "Make this my home screen" to { startSafely(Intent(Settings.ACTION_HOME_SETTINGS)) },
+                      (if (fullBar) "Hide the panel's top bar" else "Show the panel's top bar") to {
+                          prefs.edit().putBoolean("topBar", !fullBar).apply()
+                          applyTopBar()
+                      },
+                      "Show hidden apps" to {
+                          saveHidden(emptySet())
+                          toast("All apps are shown again.")
+                      },
+                      "Panel settings" to { startSafely(Intent(Settings.ACTION_SETTINGS)) },
+                      "Status and problems" to { showStatus() }
+                  )
+              }
+
+              private fun menu(title: String, vararg items: Pair<String, () -> Unit>) {
+                  show(
+                      AlertDialog.Builder(this)
+                          .setTitle(title)
+                          .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
+                  )
+              }
+
+              private fun show(builder: AlertDialog.Builder) {
+                  if (isFinishing) return
+                  dialog?.dismiss()
+                  dialog = builder.show()
+              }
+
+              private fun showVolume() {
+                  val audio = getSystemService(AudioManager::class.java)
+                  val bar = SeekBar(this)
+                  bar.max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                  bar.progress = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                  bar.setPadding(60, 50, 60, 30)
+                  bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, value: Int, byUser: Boolean) {
+                          if (!byUser) return
+                          try {
+                              audio.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0)
+                          } catch (e: SecurityException) {
+                              toast("The panel controls the volume itself.")
+                          }
+                      }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  show(
+                      AlertDialog.Builder(this).setTitle("Music volume").setView(bar)
+                          .setPositiveButton("Done", null)
+                  )
+              }
+
+              private fun showLife() {
+                  val names = arrayOf("Off (lightest)", "Calm", "Busy")
+                  show(
+                      AlertDialog.Builder(this)
+                          .setTitle("Street life")
+                          .setSingleChoiceItems(names, prefs.getInt("life", 1)) { box, i ->
+                              prefs.edit().putInt("life", i).apply()
+                              world?.life = i
+                              drive.lively = world != null && i > 0
+                              box.dismiss()
+                          }
+                  )
+              }
+
+              private fun currentPreset(): Sound.Preset {
+                  val all = Sound.Preset.values()
+                  return all[prefs.getInt("sound", 0).coerceIn(0, all.size - 1)]
+              }
+
+              private fun showSound() {
+                  val all = Sound.Preset.values()
+                  show(
+                      AlertDialog.Builder(this)
+                          .setTitle("Equalizer")
+                          .setSingleChoiceItems(
+                              all.map { it.title }.toTypedArray(), currentPreset().ordinal
+                          ) { box, i ->
+                              prefs.edit().putInt("sound", i).apply()
+                              if (!Sound.select(all[i])) toast("This panel blocks it. Use the panel's own EQ.")
+                              box.dismiss()
+                          }
+                  )
+              }
+
+              /** Opens Google Maps with live traffic colours. */
+              @SuppressLint("MissingPermission")
+              private fun showTraffic() {
+                  val here = try {
+                      if (hasGpsPermission()) location.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                      else null
+                  } catch (e: Exception) {
+                      null
+                  }
+                  val spot =
+                      if (here == null) "" else "&center=${here.latitude}%2C${here.longitude}&zoom=15"
+                  val link = "https://www.google.com/maps/@?api=1&map_action=map&layer=traffic$spot"
+                  startSafely(
+                      Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage("com.google.android.apps.maps")
+                  )
+              }
+
+              private fun showStatus() {
+                  val version = try {
+                      packageManager.getPackageInfo(packageName, 0).versionName
+                  } catch (e: Exception) {
+                      "?"
+                  }
+                  val crash = CrashLog.read(this)
+                  val words = StringBuilder()
+                  words.append("Version $version\nAndroid ${android.os.Build.VERSION.RELEASE}")
+                  words.append(" (level ${android.os.Build.VERSION.SDK_INT})\n\n")
+                  words.append(world?.report ?: "The 3D view is off")
+                  words.append("\n\nHeadlight signal: ${lights.signal ?: "not set up"}")
+                  words.append("\n\nLast crash: ${if (crash.isEmpty()) "none" else crash}")
+                  val builder = AlertDialog.Builder(this)
+                      .setTitle("Status and problems")
+                      .setMessage(words)
+                      .setPositiveButton("Close", null)
+                  if (crash.isNotEmpty()) builder.setNeutralButton("Clear crash") { _, _ -> CrashLog.clear(this) }
+                  if (world == null) {
+                      builder.setNegativeButton("Turn on 3D view") { _, _ ->
+                          prefs.edit().putInt("starts", 0).commit()
+                          recreate()
+                      }
+                  }
+                  show(builder)
+              }
+
+              // ---- Headlights ----
+
+              private fun showHeadlights() {
+                  if (drive.isMoving) {
+                      toast("Please park first.")
+                      return
+                  }
+                  val now = when (lights.read()) {
+                      true -> "Your headlights are ON."
+                      false -> "Your headlights are OFF."
+                      null -> "Not set up yet. The test takes three steps. Stay parked."
+                  }
+                  val builder = AlertDialog.Builder(this)
+                      .setTitle("Headlight detection")
+                      .setMessage(now)
+                      .setPositiveButton("Start test") { _, _ -> testHeadlights() }
+                      .setNegativeButton("Close", null)
+                  if (lights.signal != null) {
+                      builder.setNeutralButton("Forget") { _, _ ->
+                          lights.forget()
+                          drive.setHeadlights(null)
+                      }
+                  }
+                  show(builder)
+              }
+
+              private fun testHeadlights() {
+                  step("Step 1 of 3", "Turn your headlights OFF. Wait 3 seconds, then tap Next.") { off ->
+                      step("Step 2 of 3", "Turn your headlights ON. Wait 3 seconds, then tap Next.") { on ->
+                          step("Step 3 of 3", "Turn them OFF again. Wait 3 seconds, then tap Next.") { again ->
+                              val found = lights.learn(off, on, again)
+                              drive.setHeadlights(lights.read())
+                              show(
+                                  AlertDialog.Builder(this)
+                                      .setTitle("Headlight detection")
+                                      .setMessage(
+                                          if (found != null) {
+                                              "It works. The main screen now shows your headlights.\n\nSignal: $found"
+                                          } else {
+                                              "Nothing changed that apps can read. Either the panel's " +
+                                                  "headlight wire (ILL) is not connected, or this panel " +
+                                                  "keeps the signal to itself."
+                                          }
+                                      )
+                                      .setPositiveButton("Close", null)
+                              )
+                          }
+                      }
+                  }
+              }
+
+              private fun step(
+                  title: String, words: String,
+                  done: (Pair<Map<String, String>, Map<String, String>>) -> Unit
+              ) {
+                  show(
+                      AlertDialog.Builder(this)
+                          .setTitle(title)
+                          .setMessage(words)
+                          .setCancelable(false)
+                          .setNegativeButton("Cancel", null)
+                          .setPositiveButton("Next") { _, _ ->
+                              toast("Checking...")
+                              thread {
+                                  val first = lights.snapshot()
+                                  Thread.sleep(1500L)
+                                  val second = lights.snapshot()
+                                  runOnUiThread { done(first to second) }
+                              }
+                          }
+                  )
               }
 
               // ---- GPS ----
@@ -3149,11 +4826,11 @@ jobs:
               }
 
               override fun onLocationChanged(loc: Location) {
-                  if (loc.hasSpeed()) drive.onSpeed(loc.speed * 3.6f)
-                  world.onFix(
-                      loc.latitude, loc.longitude,
-                      if (loc.hasSpeed()) loc.speed else 0f,
-                      if (loc.hasBearing()) loc.bearing else null
+                  val speed = filter.clean(if (loc.hasSpeed()) loc.speed else 0f)
+                  drive.onSpeed(speed * 3.6f)
+                  world?.onFix(
+                      loc.latitude, loc.longitude, speed,
+                      if (loc.hasBearing() && speed > 0f) loc.bearing else null
                   )
 
                   // Refresh prayer times after moving roughly 5 km.
@@ -3175,192 +4852,9 @@ jobs:
               @Deprecated("Deprecated in Java")
               override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
 
-              // ---- Dock ----
-
-              private fun makeDock(): View {
-                  val tall = resources.displayMetrics.heightPixels
-                  val row = LinearLayout(this)
-                  row.gravity = Gravity.CENTER
-                  listOf(
-                      "Music" to R.drawable.ic_music,
-                      "Bluetooth" to R.drawable.ic_bluetooth,
-                      "Video" to R.drawable.ic_video,
-                      "YouTube" to R.drawable.ic_tv
-                  ).forEach { (name, icon) ->
-                      val button = TextView(this)
-                      button.text = name
-                      button.setTextSize(TypedValue.COMPLEX_UNIT_PX, tall * 0.025f)
-                      button.gravity = Gravity.CENTER
-                      button.setPadding(0, (tall * 0.016f).toInt(), 0, (tall * 0.008f).toInt())
-                      val size = (tall * 0.05f).toInt()
-                      val picture = getDrawable(icon)?.mutate()
-                      picture?.setBounds(0, 0, size, size)
-                      button.setCompoundDrawables(null, picture, null, null)
-                      button.setOnClickListener { tap(name) }
-                      button.setOnLongClickListener {
-                          chooseFor(name)
-                          true
-                      }
-                      dockButtons.add(button)
-                      row.addView(button, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-                  }
-                  dock = row
-                  return row
-              }
-
-              /** Dark text by day, light text by night. */
-              private fun restyle(bright: Boolean) {
-                  val ink = if (bright) Color.rgb(23, 26, 32) else Color.rgb(242, 244, 246)
-                  val back = GradientDrawable()
-                  back.cornerRadius = resources.displayMetrics.widthPixels * 0.02f
-                  back.setColor(
-                      if (bright) Color.argb(224, 255, 255, 255) else Color.argb(224, 24, 28, 33)
-                  )
-                  dock?.background = back
-                  for (button in dockButtons) {
-                      button.setTextColor(ink)
-                      button.compoundDrawables[1]?.setTint(ink)
-                  }
-                  for (button in mediaButtons) button.setColorFilter(ink)
-              }
-
-              private fun tap(name: String) {
-                  if ((name == "Video" || name == "YouTube") && drive.isMoving) {
-                      toast("$name opens when the car is stopped.")
-                      return
-                  }
-                  val app = savedApp(name)
-                  if (app != null) {
-                      open(app)
-                      return
-                  }
-                  when (name) {
-                      "Video" -> startActivity(Intent(this, VideoActivity::class.java))
-                      "YouTube" -> {
-                          val youtube = packageManager.getLaunchIntentForPackage("com.google.android.youtube")
-                          if (youtube != null) startActivity(youtube) else chooseFor(name)
-                      }
-                      else -> chooseFor(name)
-                  }
-              }
-
-              // ---- Menu, traffic and apps ----
-
-              private fun showMenu() {
-                  val items = arrayOf("Equalizer", "WiFi", "Bluetooth settings", "All apps", "Panel settings")
-                  AlertDialog.Builder(this)
-                      .setItems(items) { _, i ->
-                          when (i) {
-                              0 -> showSound()
-                              1 -> openSettings(Settings.ACTION_WIFI_SETTINGS)
-                              2 -> openSettings(Settings.ACTION_BLUETOOTH_SETTINGS)
-                              3 -> pickApp("All apps") { app -> open(app) }
-                              else -> openSettings(Settings.ACTION_SETTINGS)
-                          }
-                      }
-                      .show()
-              }
-
-              /** Opens Google Maps with live traffic colours. */
-              @SuppressLint("MissingPermission")
-              private fun showTraffic() {
-                  try {
-                      val here =
-                          if (hasGpsPermission()) location.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                          else null
-                      val spot =
-                          if (here == null) ""
-                          else "&center=${here.latitude}%2C${here.longitude}&zoom=15"
-                      val link = "https://www.google.com/maps/@?api=1&map_action=map&layer=traffic$spot"
-                      startActivity(
-                          Intent(Intent.ACTION_VIEW, Uri.parse(link))
-                              .setPackage("com.google.android.apps.maps")
-                      )
-                  } catch (e: Exception) {
-                      toast("Install or update Google Maps to see live traffic.")
-                  }
-              }
-
-              private fun openSettings(action: String) {
-                  try {
-                      startActivity(Intent(action))
-                  } catch (e: Exception) {
-                      toast("Not available here. Try All apps instead.")
-                  }
-              }
-
-              private fun savedApp(name: String): ComponentName? {
-                  val saved = prefs.getString(name, null) ?: return null
-                  return ComponentName.unflattenFromString(saved)
-              }
-
-              private fun chooseFor(name: String) {
-                  pickApp("Choose the app for $name") { app ->
-                      prefs.edit().putString(name, app.flattenToString()).apply()
-                  }
-              }
-
-              private fun pickApp(title: String, onPick: (ComponentName) -> Unit) {
-                  val pm = packageManager
-                  val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                  val apps = pm.queryIntentActivities(query, 0)
-                      .filter { it.activityInfo.name != MainActivity::class.java.name }
-                      .map {
-                          it.loadLabel(pm).toString() to
-                              ComponentName(it.activityInfo.packageName, it.activityInfo.name)
-                      }
-                      .sortedBy { it.first.lowercase() }
-
-                  AlertDialog.Builder(this)
-                      .setTitle(title)
-                      .setItems(apps.map { it.first }.toTypedArray()) { _, i -> onPick(apps[i].second) }
-                      .show()
-              }
-
-              private fun open(app: ComponentName) {
-                  try {
-                      startActivity(
-                          Intent(Intent.ACTION_MAIN)
-                              .addCategory(Intent.CATEGORY_LAUNCHER)
-                              .setComponent(app)
-                              .addFlags(
-                                  Intent.FLAG_ACTIVITY_NEW_TASK or
-                                      Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
-                              )
-                      )
-                  } catch (e: Exception) {
-                      toast("Can't open this app. Hold the button to choose another.")
-                  }
-              }
-
-              // ---- Sound ----
-
-              private fun currentPreset(): Sound.Preset {
-                  val all = Sound.Preset.values()
-                  return all[prefs.getInt("sound", 0).coerceIn(0, all.size - 1)]
-              }
-
-              private fun showSound() {
-                  val all = Sound.Preset.values()
-                  AlertDialog.Builder(this)
-                      .setTitle("Equalizer")
-                      .setSingleChoiceItems(
-                          all.map { it.title }.toTypedArray(), currentPreset().ordinal
-                      ) { dialog, i ->
-                          prefs.edit().putInt("sound", i).apply()
-                          if (!Sound.select(all[i])) toast("This unit blocks it. Use the unit's own EQ.")
-                          dialog.dismiss()
-                      }
-                      .setNeutralButton("Unit's own EQ") { _, _ ->
-                          val app = savedApp("Equalizer")
-                          if (app == null) chooseFor("Equalizer") else open(app)
-                      }
-                      .show()
-              }
-
               // ---- Music buttons ----
 
-              private fun mediaRow(): View {
+              private fun makeMediaRow(): LinearLayout {
                   val row = LinearLayout(this)
                   row.gravity = Gravity.CENTER
                   listOf(
@@ -3387,11 +4881,6 @@ jobs:
 
               private fun toast(words: String) {
                   Toast.makeText(this, words, Toast.LENGTH_LONG).show()
-              }
-
-              @Deprecated("Deprecated in Java")
-              override fun onBackPressed() {
-                  // A home screen should not close.
               }
           }
           EOF
@@ -3421,4 +4910,4 @@ jobs:
           gh release create "v$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" DriveHome.apk \
             --repo "$GITHUB_REPOSITORY" \
             --title "Drive Home $GITHUB_RUN_NUMBER" \
-            --notes "Download DriveHome.apk below. Uninstall any older version first. Map data: OpenFreeMap, OpenMapTiles, OpenStreetMap."
+            --notes "Download DriveHome.apk below. Map data: OpenFreeMap, OpenMapTiles, OpenStreetMap contributors, Overture Maps Foundation."

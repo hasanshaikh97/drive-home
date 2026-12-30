@@ -1,4 +1,4 @@
- name: Build Drive Home
+name: Build Drive Home
 
 on:
   push:

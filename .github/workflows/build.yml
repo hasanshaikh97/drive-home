@@ -55,7 +55,7 @@ jobs:
                   minSdk = 23
                   targetSdk = 34
                   versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-                  versionName = "6.$versionCode"
+                  versionName = "7.$versionCode"
               }
               signingConfigs {
                   create("home") {
@@ -639,7 +639,7 @@ jobs:
                   val link = URL(address).openConnection() as HttpURLConnection
                   link.connectTimeout = 10_000
                   link.readTimeout = 20_000
-                  link.setRequestProperty("User-Agent", "DriveHome/6.0")
+                  link.setRequestProperty("User-Agent", "DriveHome/7.0")
                   try {
                       if (link.responseCode != 200) throw IOException("Status ${link.responseCode}")
                       return link.inputStream.use { it.readBytes() }
@@ -1447,7 +1447,7 @@ jobs:
                   val link = URL(address).openConnection() as HttpURLConnection
                   link.connectTimeout = 10_000
                   link.readTimeout = 20_000
-                  link.setRequestProperty("User-Agent", "DriveHome/6.0")
+                  link.setRequestProperty("User-Agent", "DriveHome/7.0")
                   try {
                       if (link.responseCode != 200) throw IOException("Status ${link.responseCode}")
                       return link.inputStream.use { it.readBytes() }
@@ -1869,7 +1869,9 @@ jobs:
           import android.opengl.GLSurfaceView
           import android.opengl.Matrix
           import android.os.SystemClock
+          import java.nio.Buffer
           import java.nio.ByteBuffer
+          import java.nio.ByteOrder
           import java.util.Locale
           import java.util.Random
           import javax.microedition.khronos.egl.EGL10
@@ -1923,13 +1925,20 @@ jobs:
               )
               private class Loaded(val tile: MapTile, val buffer: Int)
               private class Part(val start: Int, val count: Int)
+              /** One place along the straight road, from its start onwards. */
+              private class Seg(val start: Double, val kind: Int)
 
               private companion object {
                   const val CAMERA_HEIGHT = 4.4f
                   const val CAMERA_BACK = 12.75f
                   const val VIEW_METRES = 140.0
                   const val CIRCLE = 6.2832f
+                  /** Each place lasts this long, and changes into the next over twice HALF metres. */
                   const val STRETCH = 1400.0
+                  const val HALF = 150.0
+                  /** Where a shoreline waits, out of sight, before it curves in to the road. */
+                  const val FAR = 150f
+                  const val SAMPLES = 33
 
                   // Places along the straight road
                   const val PLAIN = 0
@@ -1987,8 +1996,12 @@ jobs:
                   val WATER = arrayOf(rgb(143, 191, 216), rgb(26, 40, 58))
                   val VERGE = arrayOf(rgb(169, 196, 154), rgb(31, 43, 35))
                   val SAND = arrayOf(rgb(230, 214, 174), rgb(44, 42, 38))
-                  val SEA = arrayOf(rgb(255, 255, 255), rgb(40, 56, 84))
                   val FOAM = arrayOf(rgb(255, 255, 255), rgb(125, 142, 164))
+                  // The sea from the shore outwards: pale turquoise, then deeper blue.
+                  val SEAS = arrayOf(
+                      arrayOf(rgb(191, 238, 230), rgb(38, 52, 62)), arrayOf(rgb(111, 207, 208), rgb(24, 44, 56)),
+                      arrayOf(rgb(63, 166, 198), rgb(16, 36, 52)), arrayOf(rgb(63, 134, 189), rgb(14, 30, 48))
+                  )
                   val SPARKS = arrayOf(
                       rgb(255, 214, 120), rgb(255, 120, 110), rgb(140, 200, 255),
                       rgb(170, 240, 170), rgb(240, 170, 255)
@@ -2060,6 +2073,31 @@ jobs:
               private var eventSeed = 0
               private var nextEventAt = 0f
 
+              // Places along the straight road and the ground beside it
+              private val segs = ArrayList<Seg>()
+              private var usedScene = -2
+              private var k0 = 0
+              private var k1 = 0
+              private var tt = 1f
+              // Shore distance, grass width, sand width, water width, sea (0 or 1), then five colours
+              private val riverT = FloatArray(20)
+              private val causeT = FloatArray(20)
+              private val coastT = FloatArray(20)
+              private val st = FloatArray(20)
+              private val st2 = FloatArray(20)
+              private val edges = Array(2) { FloatArray(SAMPLES * 7) }
+              private val tones = Array(2) { IntArray(SAMPLES * 12) }
+              private val seaAt = FloatArray(SAMPLES)
+              private val hazeAt = FloatArray(SAMPLES)
+              private val rawWater = FloatArray(SAMPLES * 12)
+              private val waveX = FloatArray(SAMPLES * 8)
+              private val waveHalf = FloatArray(SAMPLES * 8)
+              private val waveTone = IntArray(SAMPLES * 8)
+              private val groundData =
+                  ByteBuffer.allocateDirect((SAMPLES - 1) * (72 + 48) * 16).order(ByteOrder.nativeOrder())
+              private var groundBuffer = 0
+              private var groundCount = 0
+
               // Graphics
               private var w = 1f
               private var h = 1f
@@ -2089,10 +2127,8 @@ jobs:
               private var grade = Part(0, 0)
               private var block = Part(0, 0)
               private var trail = Part(0, 0)
-              private var water = Part(0, 0)
-              private var sea = Part(0, 0)
               private var road = Part(0, 0)
-              private var edges = Part(0, 0)
+              private var roadEdges = Part(0, 0)
               private var dashes = Part(0, 0)
               private val projection = FloatArray(16)
               private val flat = FloatArray(16)
@@ -2112,7 +2148,6 @@ jobs:
               private var waterTint = WATER[0]
               private var vergeTint = VERGE[0]
               private var sandTint = SAND[0]
-              private var seaTint = SEA[0]
               private var foamTint = FOAM[0]
 
               init {
@@ -2171,6 +2206,9 @@ jobs:
                   shapes = uploadMesh(makeShapes())
                   carBuffer = uploadMesh(Cars.build())
                   propBuffer = uploadMesh(Scenery.build())
+                  val id = IntArray(1)
+                  GLES20.glGenBuffers(1, id, 0)
+                  groundBuffer = id[0]
                   val got = IntArray(1)
                   GLES20.glGetIntegerv(GLES20.GL_SAMPLES, got, 0)
                   samples = got[0]
@@ -2304,25 +2342,8 @@ jobs:
                   }
                   block = part { sheet(0f, 1f, white, white) }
                   trail = part { sheet(-0.5f, 0.5f, clear, white) }
-                  water = part { quad(m, 0f, 0f, 1f, -1f, white) }
-                  // The sea: pale turquoise at the shore (x = 0), deeper blue further out (x = 1).
-                  sea = part {
-                      val at = floatArrayOf(0f, 0.07f, 0.25f, 1f)
-                      val tone = intArrayOf(
-                          Mesh.color(191, 238, 230), Mesh.color(111, 207, 208),
-                          Mesh.color(63, 166, 198), Mesh.color(63, 134, 189)
-                      )
-                      for (i in 0 until 3) {
-                          m.v(at[i], 0f, 0f, tone[i])
-                          m.v(at[i + 1], 0f, 0f, tone[i + 1])
-                          m.v(at[i + 1], 0f, -1f, tone[i + 1])
-                          m.v(at[i], 0f, 0f, tone[i])
-                          m.v(at[i + 1], 0f, -1f, tone[i + 1])
-                          m.v(at[i], 0f, -1f, tone[i])
-                      }
-                  }
                   road = part { quad(m, -5.4f, 16f, 5.4f, -330f, white) }
-                  edges = part {
+                  roadEdges = part {
                       quad(m, -5.5f, 16f, -5.3f, -330f, white)
                       quad(m, 5.3f, 16f, 5.5f, -330f, white)
                   }
@@ -2435,6 +2456,21 @@ jobs:
               private fun mix(c: Array<FloatArray>, t: Float) =
                   FloatArray(3) { c[0][it] + (c[1][it] - c[0][it]) * t }
 
+              private fun fill(
+                  t: FloatArray, grass: Float, sand: Float, wide: Float, sea: Float,
+                  band: FloatArray, water: Array<FloatArray>
+              ) {
+                  t[0] = 5.5f
+                  t[1] = grass
+                  t[2] = sand
+                  t[3] = wide
+                  t[4] = sea
+                  for (c in 0..2) {
+                      t[5 + c] = band[c]
+                      for (j in 0..3) t[8 + j * 3 + c] = water[j][c]
+                  }
+              }
+
               private fun prepare(d: DayState) {
                   shownDay = d
                   dark = 1f - d.daylight
@@ -2446,8 +2482,12 @@ jobs:
                   waterTint = mix(WATER, dark)
                   vergeTint = mix(VERGE, dark)
                   sandTint = mix(SAND, dark)
-                  seaTint = mix(SEA, dark)
                   foamTint = mix(FOAM, dark)
+                  val river = arrayOf(waterTint, waterTint, waterTint, waterTint)
+                  val deep = Array(4) { mix(SEAS[it], dark) }
+                  fill(riverT, 2.5f, 0f, 40f, 0f, vergeTint, river)
+                  fill(causeT, 0.9f, 0f, 400f, 0f, roadTint, river)
+                  fill(coastT, 2.9f, 6.6f, 400f, 1f, vergeTint, deep)
 
                   // The lit part of the moon, bright side towards +x, fading softly into the dark side.
                   val s = d.sky ?: return
@@ -2916,13 +2956,22 @@ jobs:
                       }
                   } else {
                       // Straight road. Also shown while the map is still loading.
+                      plan()
+                      if (buildGround()) {
+                          bind(groundBuffer)
+                          GLES20.glUniformMatrix4fv(uView, 1, false, base, 0)
+                          GLES20.glUniform3f(uTint, 1f, 1f, 1f)
+                          // The haze is already worked into these colours.
+                          GLES20.glUniform1f(uHaze, 0f)
+                          GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, groundCount)
+                          GLES20.glUniform1f(uHaze, 1f)
+                      }
                       bind(shapes)
-                      drawGround()
                       GLES20.glUniformMatrix4fv(uView, 1, false, base, 0)
                       GLES20.glUniform3f(uTint, roadTint[0], roadTint[1], roadTint[2])
                       GLES20.glDrawArrays(GLES20.GL_TRIANGLES, road.start, road.count)
                       GLES20.glUniform3f(uTint, lineTint[0], lineTint[1], lineTint[2])
-                      GLES20.glDrawArrays(GLES20.GL_TRIANGLES, edges.start, edges.count)
+                      GLES20.glDrawArrays(GLES20.GL_TRIANGLES, roadEdges.start, roadEdges.count)
                       Matrix.translateM(moved, 0, base, 0, 0f, 0f, travelled)
                       GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
                       GLES20.glDrawArrays(GLES20.GL_TRIANGLES, dashes.start, dashes.count)
@@ -2943,87 +2992,250 @@ jobs:
                   drawOwnCar(d, mapped)
               }
 
+              // ---- Places beside the straight road ----
+
+              private fun nextKind(after: Int): Int {
+                  if (surprises == 0) return PLAIN
+                  var kind = BLEND[random.nextInt(BLEND.size)]
+                  var tries = 0
+                  while (kind == after && tries++ < 8) kind = BLEND[random.nextInt(BLEND.size)]
+                  return kind
+              }
+
               /**
-               * The place beside the straight road. Each 1.4 km is one place. With the automatic
-               * setting it changes as you drive, and the next place arrives out of the distance.
+               * Keeps the list of places ahead. On automatic, a new place is added every 1.4 km.
+               * A place chosen by hand starts a little way ahead and arrives like any other.
+               * While parked it is shown at once, so you can see what you picked.
                */
-              private fun sceneAt(stretch: Int): Int {
-                  val chosen = scene
-                  if (chosen >= 0) return chosen
-                  return BLEND[(hash(stretch * 7 + 3) * BLEND.size).toInt().coerceIn(0, BLEND.size - 1)]
-              }
-
-              /** One flat strip beside the road, from near to far ahead of the car. */
-              private fun ground(x0: Float, x1: Float, near: Float, far: Float, tint: FloatArray) {
-                  Matrix.translateM(moved, 0, base, 0, x0, 0.005f, -near)
-                  Matrix.scaleM(moved, 0, x1 - x0, 1f, far - near)
-                  GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
-                  GLES20.glUniform3f(uTint, tint[0], tint[1], tint[2])
-                  GLES20.glDrawArrays(GLES20.GL_TRIANGLES, water.start, water.count)
-              }
-
-              /** Water, sand and grass for the river, causeway and coast places. */
-              private fun drawGround() {
-                  val from = odometer - 20.0
-                  val to = odometer + 150.0
-                  val deep = odometer + 290.0
-                  for (stretch in floor(from / STRETCH).toInt()..floor(deep / STRETCH).toInt()) {
-                      val kind = sceneAt(stretch)
-                      if (kind < RIVER_LEFT) continue
-                      val start = stretch * STRETCH
-                      val near = (max(start, from) - odometer).toFloat()
-                      val far = (min(start + STRETCH, to) - odometer).toFloat()
-                      val farSea = (min(start + STRETCH, deep) - odometer).toFloat()
-                      when (kind) {
-                          RIVER_LEFT -> if (far > near) {
-                              ground(-8f, -5.5f, near, far, vergeTint)
-                              ground(-48f, -8f, near, far, waterTint)
-                              ground(-260f, -48f, near, far, vergeTint)
-                          }
-                          RIVER_RIGHT -> if (far > near) {
-                              ground(5.5f, 8f, near, far, vergeTint)
-                              ground(8f, 48f, near, far, waterTint)
-                              ground(48f, 260f, near, far, vergeTint)
-                          }
-                          CAUSEWAY -> if (far > near) {
-                              ground(-300f, -6.4f, near, far, waterTint)
-                              ground(6.4f, 300f, near, far, waterTint)
-                              ground(-6.4f, -5.5f, near, far, roadTint)
-                              ground(5.5f, 6.4f, near, far, roadTint)
-                          }
-                          else -> {
-                              if (far > near) {
-                                  ground(-8.4f, -5.5f, near, far, vergeTint)
-                                  ground(-15f, -8.4f, near, far, sandTint)
+              private fun plan() {
+                  val want = scene
+                  if (segs.isEmpty()) segs.add(Seg(odometer - 300.0, if (want >= 0) want else nextKind(-1)))
+                  if (want != usedScene) {
+                      usedScene = want
+                      if (want >= 0) {
+                          if (speed < 0.5f) {
+                              segs.clear()
+                              segs.add(Seg(odometer - 300.0, want))
+                          } else {
+                              while (segs.size > 1 && segs[segs.size - 1].start > odometer + 60.0) {
+                                  segs.removeAt(segs.size - 1)
                               }
-                              if (farSea > near) {
-                                  // The sea stays visible towards the horizon instead of fading out.
-                                  GLES20.glUniform1f(uHaze, 0.55f)
-                                  Matrix.translateM(moved, 0, base, 0, -14.5f, 0.004f, -near)
-                                  Matrix.scaleM(moved, 0, -400f, 1f, farSea - near)
-                                  GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
-                                  GLES20.glUniform3f(uTint, seaTint[0], seaTint[1], seaTint[2])
-                                  GLES20.glDrawArrays(GLES20.GL_TRIANGLES, sea.start, sea.count)
-                                  GLES20.glUniform1f(uHaze, 1f)
-                              }
-                              if (far > near) {
-                                  // Lines of foam roll in towards the beach.
-                                  GLES20.glEnable(GLES20.GL_BLEND)
-                                  for (i in 0 until 7) {
-                                      val phase = (i / 7f + clockT * 0.045f) % 1f
-                                      val wide = 0.6f + phase * 1.2f
-                                      val x = -15.2f - (1f - phase) * (1f - phase) * 70f
-                                      GLES20.glUniform1f(uAlpha, sin(PI.toFloat() * phase) * 0.85f)
-                                      ground(x - wide / 2f, x + wide / 2f, near, far, foamTint)
-                                  }
-                                  GLES20.glUniform1f(uAlpha, 0.8f)
-                                  ground(-15.6f, -14.6f, near, far, foamTint)
-                                  GLES20.glUniform1f(uAlpha, 1f)
-                                  GLES20.glDisable(GLES20.GL_BLEND)
+                              val last = segs[segs.size - 1]
+                              if (last.kind != want) {
+                                  segs.add(Seg(max(odometer + 60.0 + HALF, last.start + 2 * HALF + 10.0), want))
                               }
                           }
                       }
                   }
+                  if (want < 0) {
+                      while (segs[segs.size - 1].start + STRETCH < odometer + 440.0) {
+                          val last = segs[segs.size - 1]
+                          segs.add(Seg(max(last.start + STRETCH, odometer + 60.0 + HALF), nextKind(last.kind)))
+                      }
+                  }
+                  while (segs.size > 2 && segs[1].start < odometer - 400.0) segs.removeAt(0)
+              }
+
+              /** Which place is at a distance along the road: the old one, the new one and how far between. */
+              private fun at(s: Double) {
+                  var i = segs.size - 1
+                  while (i > 0 && segs[i].start > s) i--
+                  val here = segs[i]
+                  k0 = here.kind
+                  k1 = here.kind
+                  tt = 1f
+                  if (i > 0 && s - here.start < HALF) {
+                      k0 = segs[i - 1].kind
+                      tt = (0.5 + (s - here.start) / (2 * HALF)).toFloat()
+                  } else if (i < segs.size - 1 && segs[i + 1].start - s < HALF) {
+                      k1 = segs[i + 1].kind
+                      tt = (0.5 - (segs[i + 1].start - s) / (2 * HALF)).toFloat()
+                  }
+                  tt = tt * tt * (3f - 2f * tt)
+              }
+
+              private fun sideOf(kind: Int, side: Int): FloatArray? = when (kind) {
+                  RIVER_LEFT -> if (side == 0) riverT else null
+                  RIVER_RIGHT -> if (side == 1) riverT else null
+                  CAUSEWAY -> causeT
+                  COAST -> if (side == 0) coastT else null
+                  else -> null
+              }
+
+              /**
+               * The shore on one side at a distance along the road. Where water begins or ends, the
+               * shoreline curves in from far out to the side, or back out again.
+               */
+              private fun shore(s: Double, side: Int, out: FloatArray): Boolean {
+                  at(s)
+                  val a = sideOf(k0, side)
+                  val b = sideOf(k1, side)
+                  if (a == null && b == null) return false
+                  if (a != null && b != null) {
+                      for (i in 0 until 20) out[i] = a[i] + (b[i] - a[i]) * tt
+                  } else if (b != null) {
+                      System.arraycopy(b, 0, out, 0, 20)
+                      out[0] = FAR + (5.5f - FAR) * tt
+                  } else if (a != null) {
+                      System.arraycopy(a, 0, out, 0, 20)
+                      out[0] = 5.5f + (FAR - 5.5f) * tt
+                  }
+                  return true
+              }
+
+              /** A colour faded towards the background by f, packed for the graphics chip. */
+              private fun tone(r: Float, g: Float, b: Float, f: Float): Int = Mesh.color(
+                  ((r + (back[0] - r) * f) * 255f).toInt(),
+                  ((g + (back[1] - g) * f) * 255f).toInt(),
+                  ((b + (back[2] - b) * f) * 255f).toInt()
+              )
+
+              private fun put(x: Float, y: Float, z: Float, color: Int) {
+                  groundData.putFloat(x).putFloat(y).putFloat(z).putInt(color)
+              }
+
+              /** Builds the grass, sand, water and waves beside the road for this frame. */
+              private fun buildGround(): Boolean {
+                  var wet = false
+                  for (seg in segs) if (seg.kind >= RIVER_LEFT) wet = true
+                  if (!wet) return false
+
+                  val s0 = floor((odometer - 20.0) / 10.0) * 10.0
+                  var anySea = false
+                  for (side in 0..1) {
+                      val e = edges[side]
+                      val c = tones[side]
+                      for (i in 0 until SAMPLES) {
+                          val s = s0 + i * 10.0
+                          val depth = (s - odometer).toFloat()
+                          val o = i * 7
+                          val q = i * 12
+                          if (!shore(s, side, st)) {
+                              for (j in 0..6) e[o + j] = FAR
+                              for (j in 0..11) c[q + j] = 0
+                              if (side == 0) seaAt[i] = 0f
+                              continue
+                          }
+                          // Fades with distance ahead, and while the shore is still far out to the side.
+                          val away = ((st[0] - 70f) / 80f).coerceIn(0f, 1f)
+                          val near = ((depth - 34f) / 116f).coerceIn(0f, 1f)
+                          val f1 = max(away, near)
+                          val f2 = max(away, near * 0.55f + ((depth - 200f) / 90f).coerceIn(0f, 1f) * 0.45f)
+                          val wide = st[3]
+                          e[o] = st[0]
+                          e[o + 1] = e[o] + st[1]
+                          e[o + 2] = e[o + 1] + st[2]
+                          e[o + 3] = e[o + 2] + min(28f, wide)
+                          e[o + 4] = e[o + 2] + min(100f, wide)
+                          e[o + 5] = e[o + 2] + wide
+                          e[o + 6] = e[o + 5] + if (wide < 100f) 220f else 0f
+                          val band = tone(st[5], st[6], st[7], f1)
+                          val sand = tone(sandTint[0], sandTint[1], sandTint[2], f1)
+                          val bank = tone(vergeTint[0], vergeTint[1], vergeTint[2], f1)
+                          val w0 = tone(st[8], st[9], st[10], f2)
+                          val w1 = tone(st[11], st[12], st[13], f2)
+                          val w2 = tone(st[14], st[15], st[16], f2)
+                          val w3 = tone(st[17], st[18], st[19], f2)
+                          c[q] = band
+                          c[q + 1] = band
+                          c[q + 2] = sand
+                          c[q + 3] = sand
+                          c[q + 4] = w0
+                          c[q + 5] = w1
+                          c[q + 6] = w1
+                          c[q + 7] = w2
+                          c[q + 8] = w2
+                          c[q + 9] = w3
+                          c[q + 10] = bank
+                          c[q + 11] = bank
+                          if (side == 0) {
+                              seaAt[i] = st[4]
+                              hazeAt[i] = f2
+                              System.arraycopy(st, 8, rawWater, i * 12, 12)
+                              if (st[4] > 0.01f) anySea = true
+                          }
+                      }
+                  }
+
+                  (groundData as Buffer).clear()
+                  for (side in 0..1) {
+                      val sg = if (side == 0) -1f else 1f
+                      val e = edges[side]
+                      val c = tones[side]
+                      for (i in 0 until SAMPLES - 1) {
+                          val za = -(s0 + i * 10.0 - odometer).toFloat()
+                          val zb = za - 10f
+                          val a = i * 7
+                          val b = a + 7
+                          val ca = i * 12
+                          val cb = ca + 12
+                          if (e[a] >= FAR && e[b] >= FAR) continue
+                          for (j in 0..5) {
+                              put(sg * e[a + j], 0.004f, za, c[ca + j * 2])
+                              put(sg * e[a + j + 1], 0.004f, za, c[ca + j * 2 + 1])
+                              put(sg * e[b + j + 1], 0.004f, zb, c[cb + j * 2 + 1])
+                              put(sg * e[a + j], 0.004f, za, c[ca + j * 2])
+                              put(sg * e[b + j + 1], 0.004f, zb, c[cb + j * 2 + 1])
+                              put(sg * e[b + j], 0.004f, zb, c[cb + j * 2])
+                          }
+                      }
+                  }
+
+                  if (anySea) {
+                      // Lines of foam roll in towards the beach and follow the shape of the shore.
+                      for (i in 0 until SAMPLES) {
+                          val shoreX = edges[0][i * 7 + 2]
+                          val sea = seaAt[i]
+                          val r = i * 12
+                          for (q in 0..7) {
+                              val phase = (q / 7f + clockT * 0.045f) % 1f
+                              val out = if (q < 7) 0.2f + (1f - phase) * (1f - phase) * 70f else 0f
+                              val white = (if (q < 7) sin(PI.toFloat() * phase) * 0.85f else 0.8f) * sea
+                              var cr = 0f
+                              var cg = 0f
+                              var cb = 0f
+                              for (ch in 0..2) {
+                                  val under = when {
+                                      out < 28f -> rawWater[r + ch] + (rawWater[r + 3 + ch] - rawWater[r + ch]) * out / 28f
+                                      else -> rawWater[r + 3 + ch] +
+                                          (rawWater[r + 6 + ch] - rawWater[r + 3 + ch]) * min(1f, (out - 28f) / 72f)
+                                  }
+                                  val v = under + (foamTint[ch] - under) * white
+                                  if (ch == 0) cr = v else if (ch == 1) cg = v else cb = v
+                              }
+                              waveTone[i * 8 + q] = tone(cr, cg, cb, hazeAt[i])
+                              waveX[i * 8 + q] = if (sea > 0.01f) shoreX + out else FAR
+                              waveHalf[i * 8 + q] = if (sea > 0.01f) (if (q < 7) 0.3f + phase * 0.6f else 0.5f) else 0f
+                          }
+                      }
+                      for (i in 0 until SAMPLES - 1) {
+                          val za = -(s0 + i * 10.0 - odometer).toFloat()
+                          val zb = za - 10f
+                          for (q in 0..7) {
+                              val a = i * 8 + q
+                              val b = a + 8
+                              if (waveHalf[a] == 0f && waveHalf[b] == 0f) continue
+                              val xa = -waveX[a]
+                              val xb = -waveX[b]
+                              val ha = waveHalf[a]
+                              val hb = waveHalf[b]
+                              put(xa - ha, 0.012f, za, waveTone[a])
+                              put(xa + ha, 0.012f, za, waveTone[a])
+                              put(xb + hb, 0.012f, zb, waveTone[b])
+                              put(xa - ha, 0.012f, za, waveTone[a])
+                              put(xb + hb, 0.012f, zb, waveTone[b])
+                              put(xb - hb, 0.012f, zb, waveTone[b])
+                          }
+                      }
+                  }
+
+                  val bytes = groundData.position()
+                  groundCount = bytes / 16
+                  if (groundCount == 0) return false
+                  (groundData as Buffer).position(0)
+                  GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, groundBuffer)
+                  GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, bytes, groundData, GLES20.GL_DYNAMIC_DRAW)
+                  return true
               }
 
               private fun prop(type: Int, x: Float, ahead: Float, size: Float) {
@@ -3033,7 +3245,7 @@ jobs:
                   GLES20.glDrawArrays(GLES20.GL_TRIANGLES, Scenery.start[type], Scenery.count[type])
               }
 
-              /** Trees, palms, shrubs, lamps, posts and the far headland. */
+              /** Trees, palms, shrubs, lamps, posts and the far headland. Near a change, old and new mix. */
               private fun drawProps() {
                   val from = odometer - 20.0
                   val to = odometer + 150.0
@@ -3042,76 +3254,91 @@ jobs:
                   val light = 1f - 0.72f * dark
                   GLES20.glUniform3f(uTint, light, light, light)
 
-                  // A green headland far along the coast. It fades in and out with the coast road.
-                  val stretch = floor(odometer / STRETCH).toInt()
-                  if (sceneAt(stretch) == COAST) {
-                      val into = (odometer - stretch * STRETCH).toFloat()
-                      val left = ((stretch + 1) * STRETCH - odometer).toFloat() - 260f
-                      val lasts = sceneAt(stretch + 1) == COAST
-                      val show = (min(into, if (lasts) 1000f else left) / 120f).coerceIn(0f, 1f) *
-                          (if (sceneAt(stretch - 1) == COAST) 1f else (into / 120f).coerceIn(0f, 1f))
-                      if (show > 0f) {
-                          GLES20.glEnable(GLES20.GL_BLEND)
-                          GLES20.glUniform1f(uAlpha, show)
-                          GLES20.glUniform1f(uHaze, 0.55f)
-                          Matrix.translateM(moved, 0, base, 0, -165f, -2f, -250f)
-                          Matrix.scaleM(moved, 0, 110f, 15f, 55f)
-                          GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
-                          GLES20.glDrawArrays(GLES20.GL_TRIANGLES, Scenery.start[Scenery.HILL], Scenery.count[Scenery.HILL])
-                          Matrix.translateM(moved, 0, base, 0, -255f, -1.5f, -275f)
-                          Matrix.scaleM(moved, 0, 50f, 8f, 30f)
-                          GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
-                          GLES20.glDrawArrays(GLES20.GL_TRIANGLES, Scenery.start[Scenery.HILL], Scenery.count[Scenery.HILL])
-                          GLES20.glUniform1f(uHaze, 1f)
-                          GLES20.glUniform1f(uAlpha, 1f)
-                          GLES20.glDisable(GLES20.GL_BLEND)
-                      }
+                  // A green headland far along the coast. It fades in and out with the sea.
+                  val show = if (shore(odometer + 230.0, 0, st2)) {
+                      st2[4] * ((FAR - st2[0]) / (FAR - 5.5f)).coerceIn(0f, 1f)
+                  } else 0f
+                  if (show > 0.01f) {
+                      GLES20.glEnable(GLES20.GL_BLEND)
+                      GLES20.glUniform1f(uAlpha, show)
+                      GLES20.glUniform1f(uHaze, 0.55f)
+                      Matrix.translateM(moved, 0, base, 0, -165f, -2f, -250f)
+                      Matrix.scaleM(moved, 0, 110f, 15f, 55f)
+                      GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
+                      GLES20.glDrawArrays(GLES20.GL_TRIANGLES, Scenery.start[Scenery.HILL], Scenery.count[Scenery.HILL])
+                      Matrix.translateM(moved, 0, base, 0, -255f, -1.5f, -275f)
+                      Matrix.scaleM(moved, 0, 50f, 8f, 30f)
+                      GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
+                      GLES20.glDrawArrays(GLES20.GL_TRIANGLES, Scenery.start[Scenery.HILL], Scenery.count[Scenery.HILL])
+                      GLES20.glUniform1f(uHaze, 1f)
+                      GLES20.glUniform1f(uAlpha, 1f)
+                      GLES20.glDisable(GLES20.GL_BLEND)
                   }
 
-                  if (surprises > 0 || scene >= 0) {
-                      for (slot in floor(from / 13.0).toInt()..floor(to / 13.0).toInt()) {
-                          val ahead = (slot * 13.0 - odometer).toFloat()
-                          val kind = sceneAt(floor(slot * 13.0 / STRETCH).toInt())
-                          if (kind == PLAIN) continue
-                          for (side in 0..1) {
-                              val pick = hash(slot * 2 + side)
-                              val wide = hash(slot * 2 + side + 9001)
-                              val land = if (pick < 0.45f) Scenery.ROUND else if (pick < 0.7f) Scenery.SHRUB
-                                  else if (pick < 0.82f) Scenery.PALM else -1
-                              // Beside the water there are only a few low shrubs and the odd palm.
-                              val shore = if (pick < 0.3f) Scenery.SHRUB else -1
-                              var near = false
-                              val type = when (kind) {
-                                  AVENUE -> if (pick < 0.7f) Scenery.ROUND else if (pick < 0.85f) Scenery.SHRUB else -1
-                                  PALMS -> if (pick < 0.6f) Scenery.PALM else -1
-                                  BLOSSOM -> if (pick < 0.35f) Scenery.RED else if (pick < 0.65f) Scenery.YELLOW
-                                      else if (pick < 0.8f) Scenery.SHRUB else -1
-                                  OPEN -> if (pick < 0.35f) Scenery.SHRUB else -1
-                                  LAMPS, CAUSEWAY -> if (slot % 2 == 0) Scenery.LAMP else -1
-                                  RIVER_LEFT -> if (side == 0) { near = true; shore } else land
-                                  RIVER_RIGHT -> if (side == 1) { near = true; shore } else land
-                                  else -> if (side == 0) {
-                                      near = true
-                                      if (pick < 0.14f) Scenery.PALM else if (pick < 0.4f) Scenery.SHRUB else -1
-                                  } else land
-                              }
-                              if (type < 0) continue
-                              val lamp = type == Scenery.LAMP
-                              val out = if (lamp) (if (kind == CAUSEWAY) 6f else 6.6f) else if (near) 6.9f else 7.6f + wide * 3.5f
-                              prop(type, (if (side == 0) -1f else 1f) * out, ahead, if (lamp) 1f else 0.8f + wide * 0.5f)
+                  for (slot in floor(from / 13.0).toInt()..floor(to / 13.0).toInt()) {
+                      val s = slot * 13.0
+                      val ahead = (s - odometer).toFloat()
+                      at(s)
+                      val kind = if (hash(slot * 5 + 11) < tt) k1 else k0
+                      if (kind == PLAIN) continue
+                      for (side in 0..1) {
+                          val pick = hash(slot * 2 + side)
+                          val wide = hash(slot * 2 + side + 9001)
+                          val land = if (pick < 0.45f) Scenery.ROUND else if (pick < 0.7f) Scenery.SHRUB
+                              else if (pick < 0.82f) Scenery.PALM else -1
+                          // Beside the water there are only a few low shrubs and the odd palm.
+                          val low = if (pick < 0.3f) Scenery.SHRUB else -1
+                          var near = false
+                          val type = when (kind) {
+                              AVENUE -> if (pick < 0.7f) Scenery.ROUND else if (pick < 0.85f) Scenery.SHRUB else -1
+                              PALMS -> if (pick < 0.6f) Scenery.PALM else -1
+                              BLOSSOM -> if (pick < 0.35f) Scenery.RED else if (pick < 0.65f) Scenery.YELLOW
+                                  else if (pick < 0.8f) Scenery.SHRUB else -1
+                              OPEN -> if (pick < 0.35f) Scenery.SHRUB else -1
+                              LAMPS, CAUSEWAY -> if (slot % 2 == 0) Scenery.LAMP else -1
+                              RIVER_LEFT -> if (side == 0) { near = true; low } else land
+                              RIVER_RIGHT -> if (side == 1) { near = true; low } else land
+                              else -> if (side == 0) {
+                                  near = true
+                                  if (pick < 0.14f) Scenery.PALM else if (pick < 0.4f) Scenery.SHRUB else -1
+                              } else land
                           }
+                          if (type < 0) continue
+                          val lamp = type == Scenery.LAMP
+                          val out = if (lamp) (if (kind == CAUSEWAY) 6f else 6.6f) else if (near) 6.9f else 7.6f + wide * 3.5f
+                          // Nothing stands in the water, and shore plants wait until the shore has arrived.
+                          if (shore(s, side, st2)) {
+                              val dry = st2[0] + st2[1] - 0.4f
+                              val wet = st2[0] + st2[1] + st2[2] + st2[3]
+                              if (out > dry && out < wet) continue
+                              if (near && out < st2[0] - 0.2f) continue
+                          } else if (near) {
+                              continue
+                          }
+                          prop(type, (if (side == 0) -1f else 1f) * out, ahead, if (lamp) 1f else 0.8f + wide * 0.5f)
                       }
                   }
 
                   // Low posts along the coast road, and railings on the causeway.
                   for (i in floor(from / 3.0).toInt()..floor((odometer + 110.0) / 3.0).toInt()) {
-                      val kind = sceneAt(floor(i * 3.0 / STRETCH).toInt())
+                      val s = i * 3.0
+                      at(s)
+                      val kind = if (hash(i * 3 + 5) < tt) k1 else k0
                       if (kind != COAST && kind != CAUSEWAY) continue
-                      val ahead = (i * 3.0 - odometer).toFloat()
-                      prop(Scenery.POST, -6.1f, ahead, 1f)
-                      if (kind == CAUSEWAY) prop(Scenery.POST, 6.1f, ahead, 1f)
+                      val ahead = (s - odometer).toFloat()
+                      if (shore(s, 0, st2) && st2[0] < 6.2f) prop(Scenery.POST, -6.1f, ahead, 1f)
+                      if (kind == CAUSEWAY && shore(s, 1, st2) && st2[0] < 6.2f) prop(Scenery.POST, 6.1f, ahead, 1f)
                   }
                   GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+              }
+
+              /** One soft patch of headlight on the road. */
+              private fun beam(x: Float, z: Float, wide: Float, long: Float, alpha: Float) {
+                  Matrix.translateM(moved, 0, base, 0, x, 0.03f, z)
+                  Matrix.scaleM(moved, 0, wide, 1f, long)
+                  GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
+                  GLES20.glUniform1f(uAlpha, alpha)
+                  GLES20.glDrawArrays(GLES20.GL_TRIANGLES, pool.start, pool.count)
               }
 
               private fun drawOwnCar(d: DayState, mapped: Boolean) {
@@ -3124,13 +3351,13 @@ jobs:
                   GLES20.glUniform1f(uAlpha, 0.3f + 0.2f * dark)
                   GLES20.glDrawArrays(GLES20.GL_TRIANGLES, shadow.start, shadow.count)
 
-                  if (d.lamps && dark > 0.3f) {
-                      Matrix.translateM(moved, 0, base, 0, 0f, 0.03f, -19f)
-                      Matrix.scaleM(moved, 0, 4.2f, 1f, 17f)
-                      GLES20.glUniformMatrix4fv(uView, 1, false, moved, 0)
+                  // Headlights: a wide soft wash and two brighter beams, one from each lamp.
+                  val lit = if (d.lamps) dark else 0f
+                  if (lit > 0.05f) {
                       GLES20.glUniform3f(uTint, 1f, 0.94f, 0.82f)
-                      GLES20.glUniform1f(uAlpha, 0.3f * dark)
-                      GLES20.glDrawArrays(GLES20.GL_TRIANGLES, pool.start, pool.count)
+                      beam(0f, -21f, 5.4f, 20f, 0.22f * lit)
+                      beam(-0.75f, -17f, 2.4f, 15f, 0.45f * lit)
+                      beam(0.75f, -17f, 2.4f, 15f, 0.45f * lit)
                   }
                   GLES20.glDisable(GLES20.GL_BLEND)
                   GLES20.glUniform1f(uAlpha, 1f)
@@ -3144,9 +3371,28 @@ jobs:
                   val body = 1f - 0.36f * dark
                   GLES20.glUniform3f(uTint, body, body, body)
                   GLES20.glDrawArrays(GLES20.GL_TRIANGLES, Cars.bodyStart[Cars.EGO], Cars.bodyCount[Cars.EGO])
-                  if (braking) GLES20.glUniform3f(uTint, 1f, 0.23f, 0.19f)
-                  else GLES20.glUniform3f(uTint, tailTint[0], tailTint[1], tailTint[2])
+                  when {
+                      braking -> GLES20.glUniform3f(uTint, 1f, 0.3f, 0.25f)
+                      lit > 0.05f -> GLES20.glUniform3f(
+                          uTint, tailTint[0] + (0.85f - tailTint[0]) * lit, 0.2f, 0.16f
+                      )
+                      else -> GLES20.glUniform3f(uTint, tailTint[0], tailTint[1], tailTint[2])
+                  }
                   GLES20.glDrawArrays(GLES20.GL_TRIANGLES, Cars.tailStart[Cars.EGO], Cars.tailCount[Cars.EGO])
+
+                  // A red glow around the tail lights at night, stronger when braking.
+                  if (lit > 0.05f || braking) {
+                      bind(shapes)
+                      GLES20.glEnable(GLES20.GL_BLEND)
+                      Matrix.translateM(view, 0, moved, 0, 0f, 0.6f, 2.34f)
+                      Matrix.scaleM(view, 0, 1.6f, 0.65f, 1f)
+                      GLES20.glUniformMatrix4fv(uView, 1, false, view, 0)
+                      GLES20.glUniform3f(uTint, 1f, 0.27f, 0.22f)
+                      GLES20.glUniform1f(uAlpha, if (braking) 0.9f else 0.65f * lit)
+                      GLES20.glDrawArrays(GLES20.GL_TRIANGLES, glow.start, glow.count)
+                      GLES20.glUniform1f(uAlpha, 1f)
+                      GLES20.glDisable(GLES20.GL_BLEND)
+                  }
                   GLES20.glDisable(GLES20.GL_DEPTH_TEST)
               }
 
@@ -4965,19 +5211,22 @@ jobs:
 
               // ---- View options ----
 
+              /** The switcher on the bottom-left button: view, traffic, scenery and surprises. */
               private fun showViewMenu() {
                   val popup = PopupMenu(this, viewButton)
                   val menu = popup.menu
                   menu.add(0, 1, 0, "Real map").setCheckable(true).setChecked(mode == 0)
                   menu.add(0, 2, 1, "Straight road").setCheckable(true).setChecked(mode == 1)
                   menu.add(0, 3, 2, "Traffic (decorative)").setCheckable(true).setChecked(traffic)
-                  menu.add(0, 4, 3, "Scenery for the straight road")
+                  menu.add(0, 4, 3, "Scenery")
+                  menu.add(0, 5, 4, "Surprises")
                   popup.setOnMenuItemClickListener { item ->
                       when (item.itemId) {
                           1 -> mode = 0
                           2 -> mode = 1
                           3 -> traffic = !traffic
-                          else -> showScenes()
+                          4 -> showScenes()
+                          else -> showSurprises()
                       }
                       prefs.edit().putInt("mode", mode).putBoolean("traffic", traffic).apply()
                       applyView()
@@ -5319,8 +5568,9 @@ jobs:
                   dialog = builder.show()
               }
 
+              /** How much happens by itself: birds, aeroplanes, fireworks and changing scenery. */
               private fun showSurprises() {
-                  val names = arrayOf("Off (lightest)", "Some", "Lots")
+                  val names = arrayOf("Off (plain road, lightest)", "Some", "Lots")
                   show(
                       AlertDialog.Builder(this)
                           .setTitle("Surprises")
